@@ -359,6 +359,97 @@ pub const Value = union(enum) {
     }
 };
 
+pub const CoercedRef = struct {
+    val: Value,
+    owned: bool,
+
+    pub fn deinit(self: *CoercedRef, allocator: std.mem.Allocator) void {
+        if (self.owned) self.val.deinit(allocator);
+    }
+};
+
+/// Zero-allocation column coercion fast path: borrows `val` directly when its runtime tag
+/// and constraints already match `spec`, falling back to allocating `coerceForColumn` otherwise.
+pub fn coerceForColumnBorrowed(allocator: std.mem.Allocator, val: Value, spec: TypeSpec, dialect: Dialect) !CoercedRef {
+    if (val == .null_val) return .{ .val = .null_val, .owned = false };
+    switch (spec.col_type) {
+        .integer => {
+            if (spec.logical_type == .boolean) {
+                return .{ .val = .{ .boolean = val.isTruthy() }, .owned = false };
+            }
+            const iv = try val.toInt64();
+            if (spec.int_bits) |bits| {
+                switch (bits) {
+                    8 => if (iv < -128 or iv > 127) return error.IntegerOverflow,
+                    16 => if (iv < -32768 or iv > 32767) return error.IntegerOverflow,
+                    24 => if (iv < -8388608 or iv > 8388607) return error.IntegerOverflow,
+                    32 => if (iv < -2147483648 or iv > 2147483647) return error.IntegerOverflow,
+                    else => {},
+                }
+            }
+            return .{ .val = .{ .integer = iv }, .owned = false };
+        },
+        .unsigned => {
+            const uv = try val.toUint64();
+            if (spec.int_bits) |bits| {
+                const max_v: u64 = switch (bits) {
+                    8 => 255,
+                    16 => 65535,
+                    24 => 16777215,
+                    32 => 4294967295,
+                    else => std.math.maxInt(u64),
+                };
+                if (uv > max_v) return error.IntegerOverflow;
+            }
+            return .{ .val = .{ .unsigned = uv }, .owned = false };
+        },
+        .real => {
+            const f = try val.toFloat64();
+            if (std.math.isNan(f) or std.math.isInf(f)) return error.FloatOverflow;
+            if (spec.logical_type == .float32) {
+                const f32v: f32 = @floatCast(f);
+                if (std.math.isInf(f32v)) return error.FloatOverflow;
+                return .{ .val = .{ .real = @floatCast(f32v) }, .owned = false };
+            }
+            return .{ .val = .{ .real = f }, .owned = false };
+        },
+        .text => {
+            const s_opt: ?[]const u8 = switch (val) {
+                .text => |t| t,
+                .blob => |b| b,
+                .json => |j| j,
+                else => null,
+            };
+            if (s_opt) |s| {
+                if (spec.max_len) |limit| {
+                    if (unicode.runeCount(s) > limit) return error.ValueTooLong;
+                }
+                return .{ .val = .{ .text = @constCast(s) }, .owned = false };
+            }
+            return .{ .val = try coerceForColumn(allocator, val, spec, dialect), .owned = true };
+        },
+        .blob => {
+            const b_opt: ?[]const u8 = switch (val) {
+                .blob => |b| b,
+                .text => |t| t,
+                else => return error.TypeMismatch,
+            };
+            if (b_opt) |b| {
+                if (spec.max_len) |limit| {
+                    if (b.len > limit) return error.ValueTooLong;
+                    if (spec.is_fixed_binary and b.len < limit) {
+                        return .{ .val = try coerceForColumn(allocator, val, spec, dialect), .owned = true };
+                    }
+                }
+                return .{ .val = .{ .blob = @constCast(b) }, .owned = false };
+            }
+            return .{ .val = try coerceForColumn(allocator, val, spec, dialect), .owned = true };
+        },
+        .unknown => return .{ .val = val, .owned = false },
+        .decimal, .json => return .{ .val = try coerceForColumn(allocator, val, spec, dialect), .owned = true },
+    }
+}
+
 /// Enforces column type rules, affinity conversions, VARCHAR/VARBINARY/BINARY limits, int widths, DECIMAL(p,s), JSON.
 pub fn coerceForColumn(allocator: std.mem.Allocator, val: Value, spec: TypeSpec, dialect: Dialect) !Value {
     if (val == .null_val) return .null_val;
@@ -470,6 +561,112 @@ pub fn coerceForColumn(allocator: std.mem.Allocator, val: Value, spec: TypeSpec,
 // ============================================================================
 // Exact SlopDB Physical Row Binary Codec (`appendValue` / `decodeRow`)
 // ============================================================================
+
+/// Stack-first byte writer that avoids heap allocation for small keys/rows (spills seamlessly to `heap`).
+pub const StackOrHeapBuf = struct {
+    stack: [512]u8 = undefined,
+    len: usize = 0,
+    using_heap: bool = false,
+    heap: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(self: *StackOrHeapBuf, allocator: std.mem.Allocator) void {
+        if (self.using_heap) self.heap.deinit(allocator);
+    }
+
+    pub fn slice(self: *const StackOrHeapBuf) []const u8 {
+        return if (self.using_heap) self.heap.items else self.stack[0..self.len];
+    }
+
+    pub fn appendByte(self: *StackOrHeapBuf, allocator: std.mem.Allocator, b: u8) !void {
+        if (!self.using_heap and self.len < self.stack.len) {
+            self.stack[self.len] = b;
+            self.len += 1;
+            return;
+        }
+        try self.spillToHeap(allocator, 1);
+        try self.heap.append(allocator, b);
+    }
+
+    pub fn appendSlice(self: *StackOrHeapBuf, allocator: std.mem.Allocator, bytes: []const u8) !void {
+        if (!self.using_heap and self.len + bytes.len <= self.stack.len) {
+            @memcpy(self.stack[self.len .. self.len + bytes.len], bytes);
+            self.len += bytes.len;
+            return;
+        }
+        try self.spillToHeap(allocator, bytes.len);
+        try self.heap.appendSlice(allocator, bytes);
+    }
+
+    pub fn appendVarint(self: *StackOrHeapBuf, allocator: std.mem.Allocator, v: u64) !void {
+        var tmp: [10]u8 = undefined;
+        var x = v;
+        var n: usize = 0;
+        while (x >= 0x80) : (n += 1) {
+            tmp[n] = @as(u8, @truncate(x)) | 0x80;
+            x >>= 7;
+        }
+        tmp[n] = @truncate(x);
+        n += 1;
+        try self.appendSlice(allocator, tmp[0..n]);
+    }
+
+    fn spillToHeap(self: *StackOrHeapBuf, allocator: std.mem.Allocator, extra: usize) !void {
+        if (self.using_heap) return;
+        try self.heap.ensureTotalCapacity(allocator, self.len + extra + 64);
+        self.heap.appendSliceAssumeCapacity(self.stack[0..self.len]);
+        self.using_heap = true;
+    }
+};
+
+pub fn appendValueStack(out: *StackOrHeapBuf, allocator: std.mem.Allocator, v: Value) !void {
+    switch (v) {
+        .null_val => try out.appendByte(allocator, @intFromEnum(BinType.null_val)),
+        .boolean => |b| {
+            var buf: [9]u8 = undefined;
+            buf[0] = @intFromEnum(BinType.int64);
+            std.mem.writeInt(i64, buf[1..9], if (b) 1 else 0, .little);
+            try out.appendSlice(allocator, &buf);
+        },
+        .integer => |i| {
+            var buf: [9]u8 = undefined;
+            buf[0] = @intFromEnum(BinType.int64);
+            std.mem.writeInt(i64, buf[1..9], i, .little);
+            try out.appendSlice(allocator, &buf);
+        },
+        .real => |r| {
+            var buf: [9]u8 = undefined;
+            buf[0] = @intFromEnum(BinType.float64);
+            std.mem.writeInt(u64, buf[1..9], @bitCast(r), .little);
+            try out.appendSlice(allocator, &buf);
+        },
+        .text => |s| {
+            try out.appendByte(allocator, @intFromEnum(BinType.text));
+            try out.appendVarint(allocator, s.len);
+            try out.appendSlice(allocator, s);
+        },
+        .blob => |b| {
+            try out.appendByte(allocator, @intFromEnum(BinType.blob));
+            try out.appendVarint(allocator, b.len);
+            try out.appendSlice(allocator, b);
+        },
+        .unsigned => |u| {
+            var buf: [9]u8 = undefined;
+            buf[0] = @intFromEnum(BinType.uint64);
+            std.mem.writeInt(u64, buf[1..9], u, .little);
+            try out.appendSlice(allocator, &buf);
+        },
+        .decimal => |s| {
+            try out.appendByte(allocator, @intFromEnum(BinType.decimal));
+            try out.appendVarint(allocator, s.len);
+            try out.appendSlice(allocator, s);
+        },
+        .json => |s| {
+            try out.appendByte(allocator, @intFromEnum(BinType.json));
+            try out.appendVarint(allocator, s.len);
+            try out.appendSlice(allocator, s);
+        },
+    }
+}
 
 pub fn appendValue(out: *std.ArrayList(u8), allocator: std.mem.Allocator, v: Value) !void {
     switch (v) {
@@ -689,7 +886,7 @@ fn decodeValueReuse(allocator: std.mem.Allocator, data: []const u8, slot: *Value
     }
 }
 
-inline fn skipEncodedValue(data: []const u8) !usize {
+pub inline fn skipEncodedValue(data: []const u8) !usize {
     if (data.len == 0) return error.CorruptRow;
     const tag = data[0];
     var pos: usize = 1;

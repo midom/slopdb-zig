@@ -58,6 +58,7 @@ pub const Database = struct {
     catalog_readers: [lsm_mod.max_reader_slots]CatalogReaderSlot,
     catalog: Catalog,
     lock_mgr: locking.LockManager,
+    update_stripes: [64]Io.Mutex,
     activity: activity_mod.ActivityRegistry,
     replication: ?ReplicationHook = null,
     closed: std.atomic.Value(bool),
@@ -84,6 +85,7 @@ pub const Database = struct {
             .catalog_readers = @splat(.{ .active = std.atomic.Value(u8).init(0) }),
             .catalog = cat,
             .lock_mgr = locking.LockManager.init(allocator, io, opts.deadlock_detection, opts.lock_timeout_ns),
+            .update_stripes = @splat(Io.Mutex.init),
             .activity = activity_mod.ActivityRegistry.init(allocator, io),
             .closed = std.atomic.Value(bool).init(false),
         };
@@ -862,6 +864,19 @@ pub const Session = struct {
                         );
                     },
                     .insert_plan => |*ip| {
+                        if (implicit_tx and !self.db.opts.replica and self.db.replication == null and !ip.temporary and self.overlay.writes.items.len == 0) {
+                            const r = try prepared_plan.execInsertPlanDirect(
+                                self.allocator,
+                                ip,
+                                self.db.lsm,
+                                snap,
+                                params,
+                                self.dialect,
+                                self.reader_slot,
+                            );
+                            self.changes = r.affected_rows;
+                            return r;
+                        }
                         fast_dml_res = prepared_plan.execInsertPlan(
                             self.allocator,
                             ip,
@@ -870,13 +885,44 @@ pub const Session = struct {
                             snap,
                             params,
                             self.dialect,
+                            self.reader_slot,
                         ) catch |err| {
                             self.overlay.rollbackTo(overlay_mark) catch {};
                             if (self.in_tx and self.dialect == .postgres) self.tx_aborted = true;
                             return err;
                         };
                     },
+                    .update_pk => |*up| {
+                        if (implicit_tx and !self.db.opts.replica and self.db.replication == null and !up.temporary and self.overlay.writes.items.len == 0 and self.db.lock_mgr.active_locks.load(.acquire) == 0) {
+                            const r = try prepared_plan.execUpdatePkDirect(
+                                self.allocator,
+                                up,
+                                self.db.lsm,
+                                snap,
+                                params,
+                                self.dialect,
+                                self.reader_slot,
+                                &self.db.update_stripes,
+                                self.db.io,
+                            );
+                            self.changes = r.affected_rows;
+                            return r;
+                        }
+                    },
                     .delete_pk => |*dp| {
+                        if (implicit_tx and !self.db.opts.replica and self.db.replication == null and !dp.temporary and self.overlay.writes.items.len == 0 and self.db.lock_mgr.active_locks.load(.acquire) == 0) {
+                            const r = try prepared_plan.execDeletePkDirect(
+                                self.allocator,
+                                dp,
+                                self.db.lsm,
+                                snap,
+                                params,
+                                self.dialect,
+                                self.reader_slot,
+                            );
+                            self.changes = r.affected_rows;
+                            return r;
+                        }
                         fast_dml_res = prepared_plan.execDeletePkPlan(
                             self.allocator,
                             dp,
@@ -885,6 +931,7 @@ pub const Session = struct {
                             snap,
                             params,
                             self.dialect,
+                            self.reader_slot,
                         ) catch |err| {
                             self.overlay.rollbackTo(overlay_mark) catch {};
                             if (self.in_tx and self.dialect == .postgres) self.tx_aborted = true;
@@ -1292,36 +1339,131 @@ pub const PreparedStmt = struct {
 
     pub fn exec(self: *PreparedStmt, params: []const Value) !ExecResult {
         const sess = self.session;
-        if (!sess.tx_aborted and sess.db.replication == null and params.len > 0 and self.parsed.stmt == .query and self.parsed.stmt.query.locking.mode == .none) {
-            var fast_snap: ?lsm_mod.SnapshotHandle = null;
-            const snap = if (sess.in_tx and sess.isolation == .repeatable_read) blk: {
-                if (sess.consistent_snapshot == null) {
-                    sess.consistent_snapshot = try sess.db.lsm.snapshot();
-                }
-                break :blk sess.consistent_snapshot.?;
-            } else blk: {
-                const fh = try sess.db.lsm.acquireSlotSnapshot(sess.reader_slot);
-                fast_snap = fh;
-                break :blk fh.seq;
-            };
-            defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
+        if (!sess.tx_aborted and sess.db.replication == null and params.len > 0) {
+            if (self.parsed.stmt == .query and self.parsed.stmt.query.locking.mode == .none) {
+                var fast_snap: ?lsm_mod.SnapshotHandle = null;
+                const snap = if (sess.in_tx and sess.isolation == .repeatable_read) blk: {
+                    if (sess.consistent_snapshot == null) {
+                        sess.consistent_snapshot = try sess.db.lsm.snapshot();
+                    }
+                    break :blk sess.consistent_snapshot.?;
+                } else blk: {
+                    const fh = try sess.db.lsm.acquireSlotSnapshot(sess.reader_slot);
+                    fast_snap = fh;
+                    break :blk fh.seq;
+                };
+                defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
 
-            const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
-            self.ensurePlanLocked();
-            if (self.plan == .point_select) {
-                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
-                return prepared_plan.execPointSelectPlan(
-                    self.allocator,
-                    &self.plan.point_select,
-                    &sess.overlay,
-                    sess.db.lsm,
-                    snap,
-                    params,
-                    sess.dialect,
-                    sess.reader_slot,
-                );
+                const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
+                self.ensurePlanLocked();
+                if (self.plan == .point_select) {
+                    defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                    return prepared_plan.execPointSelectPlan(
+                        self.allocator,
+                        &self.plan.point_select,
+                        &sess.overlay,
+                        sess.db.lsm,
+                        snap,
+                        params,
+                        sess.dialect,
+                        sess.reader_slot,
+                    );
+                }
+                sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+            } else if (!sess.db.opts.replica and (self.parsed.stmt == .insert or self.parsed.stmt == .update or self.parsed.stmt == .delete)) {
+                const implicit_tx = !sess.in_tx and sess.autocommit;
+                if (implicit_tx or sess.in_tx) {
+                    var fast_snap: ?lsm_mod.SnapshotHandle = null;
+                    const snap = if (sess.in_tx and sess.isolation == .repeatable_read and sess.dialect == .postgres) blk: {
+                        if (sess.consistent_snapshot == null) {
+                            sess.consistent_snapshot = try sess.db.lsm.snapshot();
+                        }
+                        break :blk sess.consistent_snapshot.?;
+                    } else blk: {
+                        const fh = try sess.db.lsm.acquireSlotSnapshot(sess.reader_slot);
+                        fast_snap = fh;
+                        break :blk fh.seq;
+                    };
+                    defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
+
+                    const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
+                    self.ensurePlanLocked();
+                    switch (self.plan) {
+                        .insert_plan => |*ip| {
+                            if (implicit_tx and !ip.temporary and sess.overlay.writes.items.len == 0) {
+                                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                                const r = try prepared_plan.execInsertPlanDirect(
+                                    self.allocator,
+                                    ip,
+                                    sess.db.lsm,
+                                    snap,
+                                    params,
+                                    sess.dialect,
+                                    sess.reader_slot,
+                                );
+                                sess.changes = r.affected_rows;
+                                return r;
+                            }
+                            if (sess.in_tx) {
+                                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                                const overlay_mark = sess.overlay.mark();
+                                const r = prepared_plan.execInsertPlan(
+                                    self.allocator,
+                                    ip,
+                                    &sess.overlay,
+                                    sess.db.lsm,
+                                    snap,
+                                    params,
+                                    sess.dialect,
+                                    sess.reader_slot,
+                                ) catch |err| {
+                                    sess.overlay.rollbackTo(overlay_mark) catch {};
+                                    if (sess.dialect == .postgres) sess.tx_aborted = true;
+                                    return err;
+                                };
+                                sess.changes = r.affected_rows;
+                                return r;
+                            }
+                        },
+                        .update_pk => |*up| {
+                            if (implicit_tx and !up.temporary and sess.overlay.writes.items.len == 0 and sess.db.lock_mgr.active_locks.load(.acquire) == 0) {
+                                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                                const r = try prepared_plan.execUpdatePkDirect(
+                                    self.allocator,
+                                    up,
+                                    sess.db.lsm,
+                                    snap,
+                                    params,
+                                    sess.dialect,
+                                    sess.reader_slot,
+                                    &sess.db.update_stripes,
+                                    sess.db.io,
+                                );
+                                sess.changes = r.affected_rows;
+                                return r;
+                            }
+                        },
+                        .delete_pk => |*dp| {
+                            if (implicit_tx and !dp.temporary and sess.overlay.writes.items.len == 0 and sess.db.lock_mgr.active_locks.load(.acquire) == 0) {
+                                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                                const r = try prepared_plan.execDeletePkDirect(
+                                    self.allocator,
+                                    dp,
+                                    sess.db.lsm,
+                                    snap,
+                                    params,
+                                    sess.dialect,
+                                    sess.reader_slot,
+                                );
+                                sess.changes = r.affected_rows;
+                                return r;
+                            }
+                        },
+                        else => {},
+                    }
+                    sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                }
             }
-            sess.db.exitCatalogRead(sess.reader_slot, used_slot);
         }
         return sess.execParsed(&self.parsed, params);
     }
@@ -1656,4 +1798,122 @@ test "Database sessions, transactions, savepoints, isolation, backup, integrity,
         defer res.deinit();
         try std.testing.expectEqual(@as(i64, 250), res.rows.items[0][0].integer);
     }
+}
+
+test "Direct prepared INSERT/UPDATE/DELETE fast paths, concurrent duplicate PK linearizability, and partial column updates" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const db_dir = try std.fmt.allocPrint(gpa, "{s}/db_direct_write", .{path_buf[0..real_len]});
+    defer gpa.free(db_dir);
+
+    const db = try Database.open(gpa, std.testing.io, db_dir, .{
+        .disable_wal_sync = true,
+        .write_buffer_size = 4096,
+        .compaction_l0_trigger = 2,
+    });
+    defer db.close() catch {};
+
+    const s0 = try db.newSession(.native);
+    defer s0.close();
+    var rc = try s0.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b TEXT NOT NULL)", &.{});
+    rc.deinit();
+
+    // 1. Concurrent 8-thread duplicate PK insert race: ONLY ONE thread must win per PK!
+    const RaceCtx = struct {
+        db: *Database,
+        wins: *std.atomic.Value(u32),
+        pk_dups: *std.atomic.Value(u32),
+        tid: i64,
+
+        fn run(ctx: @This()) void {
+            const sess = ctx.db.newSession(.native) catch return;
+            defer sess.close();
+            const ins = sess.prepare("INSERT INTO items (id, a, b) VALUES (?, ?, ?)") catch return;
+            defer ins.close();
+            for (1..25) |k| {
+                const params = [_]Value{
+                    .{ .integer = @intCast(k) },
+                    .{ .integer = ctx.tid },
+                    .{ .text = @constCast("payload") },
+                };
+                if (ins.exec(&params)) |res_val| {
+                    var res = res_val;
+                    res.deinit();
+                    _ = ctx.wins.fetchAdd(1, .monotonic);
+                } else |err| {
+                    if (err == error.PrimaryKeyViolation) {
+                        _ = ctx.pk_dups.fetchAdd(1, .monotonic);
+                    }
+                }
+            }
+        }
+    };
+
+    var wins = std.atomic.Value(u32).init(0);
+    var pk_dups = std.atomic.Value(u32).init(0);
+    var threads: [8]std.Thread = undefined;
+    for (0..8) |i| {
+        threads[i] = try std.Thread.spawn(.{}, RaceCtx.run, .{RaceCtx{
+            .db = db,
+            .wins = &wins,
+            .pk_dups = &pk_dups,
+            .tid = @intCast(i + 1),
+        }});
+    }
+    for (threads) |th| th.join();
+    try std.testing.expectEqual(@as(u32, 24), wins.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 24 * 7), pk_dups.load(.acquire));
+
+    // 2. Full-row direct UPDATE (overwrites_all_non_pk = true) + non-existent PK + NOT NULL rejection
+    const upd_all = try s0.prepare("UPDATE items SET a = ?, b = ? WHERE id = ?");
+    defer upd_all.close();
+    {
+        var r1 = try upd_all.exec(&.{ .{ .integer = 777 }, .{ .text = @constCast("updated") }, .{ .integer = 1 } });
+        try std.testing.expectEqual(@as(i64, 1), r1.affected_rows);
+        r1.deinit();
+
+        var r_miss = try upd_all.exec(&.{ .{ .integer = 1 }, .{ .text = @constCast("x") }, .{ .integer = 9999 } });
+        try std.testing.expectEqual(@as(i64, 0), r_miss.affected_rows);
+        r_miss.deinit();
+
+        try std.testing.expectError(
+            error.NotNullConstraintViolation,
+            upd_all.exec(&.{ .null_val, .{ .text = @constCast("x") }, .{ .integer = 1 } }),
+        );
+    }
+
+    // 3. Partial-column direct UPDATE (overwrites_all_non_pk = false) preserves untouched column `b`
+    const upd_part = try s0.prepare("UPDATE items SET a = ? WHERE id = ?");
+    defer upd_part.close();
+    {
+        var r2 = try upd_part.exec(&.{ .{ .integer = 888 }, .{ .integer = 1 } });
+        try std.testing.expectEqual(@as(i64, 1), r2.affected_rows);
+        r2.deinit();
+
+        var q = try s0.exec("SELECT a, b FROM items WHERE id = 1", &.{});
+        defer q.deinit();
+        try std.testing.expectEqual(@as(i64, 888), q.rows.items[0][0].integer);
+        try std.testing.expectEqualStrings("updated", q.rows.items[0][1].text);
+    }
+
+    // 4. Direct DELETE + non-existent DELETE + integrity check after flushes/compactions
+    const del_pk = try s0.prepare("DELETE FROM items WHERE id = ?");
+    defer del_pk.close();
+    {
+        var d1 = try del_pk.exec(&.{.{ .integer = 1 }});
+        try std.testing.expectEqual(@as(i64, 1), d1.affected_rows);
+        d1.deinit();
+
+        var d2 = try del_pk.exec(&.{.{ .integer = 1 }});
+        try std.testing.expectEqual(@as(i64, 0), d2.affected_rows);
+        d2.deinit();
+    }
+
+    try db.lsm.flush();
+    const rep = try db.checkIntegrity();
+    try std.testing.expectEqual(@as(u64, 23), rep.rows_checked);
 }

@@ -346,8 +346,9 @@ const GroupCommitWaiter = struct {
     mutations: []const Mutation,
     sync_wal: bool,
     record_cdc: bool,
-    done: bool = false,
-    is_leader: bool = false,
+    require_absent_since: ?u64 = null,
+    state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0), // 0=waiting, 1=done, 2=leader
+    sleeping: bool = false, // guarded by gq_mu
     seq: u64 = 0,
     err: ?anyerror = null,
     cond: Io.Condition = Io.Condition.init,
@@ -379,24 +380,39 @@ pub const LSMTree = struct {
     opts: Options,
     effective_page_size: usize,
 
-    mu: Io.RwLock, // Protects structural state (mem, imm, levels, readers, wal, file_num)
+    mu: Io.RwLock, // Protects structural state (mem, imm, levels, readers, wal)
     writer_waiting: std.atomic.Value(u32), // Non-zero when structural writer is draining reader_slots
     reader_slots: [max_reader_slots]LsmReaderSlot,
-    write_mu: Io.Mutex, // Serializes write batches, WAL appends, and CDC sequence updates
+    write_mu: Io.Mutex, // Serializes write batches, WAL appends, memtable writes, and CDC sequence updates
+    flush_mu: Io.Mutex, // Serializes imm->L0 flushes (NEVER nested with write_mu or compaction_mu)
+    compaction_mu: Io.Mutex, // Serializes level compactions (NEVER nested with write_mu or flush_mu)
+
+    // Reusable scratch buffers protected by write_mu (zero per-batch heap churn)
+    wal_entries_scratch: std.ArrayList(wal_mod.WalEntry),
+    wal_enc_scratch: std.ArrayList(u8),
+    mem_batch_scratch: std.ArrayList(memtable_mod.MemTable.BatchItem),
 
     // Group commit write queue (coalesces concurrent writers into one WAL write + one fsync)
     gq_mu: Io.Mutex,
     gq_waiters: std.ArrayList(*GroupCommitWaiter),
     gq_writer_active: bool,
 
-    // Background flush & seek-compaction worker
+    // Dedicated background flush worker (imm -> L0)
     bg_mu: Io.Mutex,
     bg_cond: Io.Condition,
     bg_stop: bool,
-    bg_pending_seek_level: ?usize,
+    bg_has_imm: bool,
     bg_thread: ?std.Thread,
 
+    // Dedicated background compaction worker (L0 -> L1 -> ... -> L6, never stalls flushes!)
+    compact_mu: Io.Mutex,
+    compact_cond: Io.Condition,
+    compact_stop: bool,
+    compact_pending_level: ?usize,
+    compact_thread: ?std.Thread,
+
     mem: *memtable_mod.MemTable,
+    mem_min_seq: u64,
     imm: ?*memtable_mod.MemTable,
     imm_wal_num: ?u64,
     wal: ?wal_mod.WalWriter,
@@ -405,7 +421,7 @@ pub const LSMTree = struct {
     block_cache: *cache_mod.BlockCache,
 
     seq_num: std.atomic.Value(u64),
-    file_num: u64,
+    file_num: std.atomic.Value(u64),
     closed: bool,
 
     // Lock-free fast snapshot pinning + dedicated overflow mutex (never touches LSMTree.mu!)
@@ -499,15 +515,26 @@ pub const LSMTree = struct {
                 .pinned_seq = std.atomic.Value(u64).init(std.math.maxInt(u64)),
             }),
             .write_mu = Io.Mutex.init,
+            .flush_mu = Io.Mutex.init,
+            .compaction_mu = Io.Mutex.init,
+            .wal_entries_scratch = .empty,
+            .wal_enc_scratch = .empty,
+            .mem_batch_scratch = .empty,
             .gq_mu = Io.Mutex.init,
             .gq_waiters = .empty,
             .gq_writer_active = false,
             .bg_mu = Io.Mutex.init,
             .bg_cond = Io.Condition.init,
             .bg_stop = false,
-            .bg_pending_seek_level = null,
+            .bg_has_imm = false,
             .bg_thread = null,
+            .compact_mu = Io.Mutex.init,
+            .compact_cond = Io.Condition.init,
+            .compact_stop = false,
+            .compact_pending_level = null,
+            .compact_thread = null,
             .mem = mem,
+            .mem_min_seq = 0,
             .imm = null,
             .imm_wal_num = null,
             .wal = null,
@@ -515,7 +542,7 @@ pub const LSMTree = struct {
             .readers = std.AutoHashMap(u64, *sstable_mod.SSTableReader).init(allocator),
             .block_cache = bc,
             .seq_num = std.atomic.Value(u64).init(0),
-            .file_num = 1,
+            .file_num = std.atomic.Value(u64).init(1),
             .closed = false,
             .snap_mu = Io.Mutex.init,
             .snapshots = std.AutoHashMap(u64, usize).init(allocator),
@@ -545,37 +572,68 @@ pub const LSMTree = struct {
         }
 
         if (opts.max_background_jobs > 0) {
-            tree.bg_thread = std.Thread.spawn(.{}, backgroundWorker, .{tree}) catch null;
+            tree.bg_thread = std.Thread.spawn(.{}, backgroundFlushWorker, .{tree}) catch null;
+            tree.compact_thread = std.Thread.spawn(.{}, backgroundCompactWorker, .{tree}) catch null;
         }
 
         return tree;
     }
 
-    fn backgroundWorker(self: *LSMTree) void {
+    fn backgroundFlushWorker(self: *LSMTree) void {
         while (true) {
-            var do_imm_flush = false;
-            var seek_lvl: ?usize = null;
             {
                 self.bg_mu.lockUncancelable(self.io);
                 defer self.bg_mu.unlock(self.io);
-                while (!self.bg_stop and self.imm == null and self.bg_pending_seek_level == null) {
+                while (!self.bg_stop and !self.bg_has_imm) {
                     self.bg_cond.wait(self.io, &self.bg_mu) catch break;
                 }
-                if (self.bg_stop and self.imm == null) return;
-                do_imm_flush = (self.imm != null);
-                seek_lvl = self.bg_pending_seek_level;
-                self.bg_pending_seek_level = null;
+                if (self.bg_stop and !self.bg_has_imm) return;
             }
-            if (do_imm_flush) {
-                self.write_mu.lockUncancelable(self.io);
-                self.flushImmutableLocked() catch {};
-                self.write_mu.unlock(self.io);
+            var trigger_l0 = false;
+            {
+                self.flush_mu.lockUncancelable(self.io);
+                trigger_l0 = self.flushImmutableFlushLocked() catch false;
+                self.flush_mu.unlock(self.io);
             }
-            if (seek_lvl) |lv| {
-                self.write_mu.lockUncancelable(self.io);
-                self.compactLevelLocked(lv) catch {};
-                self.write_mu.unlock(self.io);
+            if (trigger_l0) {
+                self.scheduleCompaction(0);
             }
+        }
+    }
+
+    fn backgroundCompactWorker(self: *LSMTree) void {
+        while (true) {
+            var lv_opt: ?usize = null;
+            {
+                self.compact_mu.lockUncancelable(self.io);
+                defer self.compact_mu.unlock(self.io);
+                while (!self.compact_stop and self.compact_pending_level == null) {
+                    self.compact_cond.wait(self.io, &self.compact_mu) catch break;
+                }
+                if (self.compact_stop) return;
+                lv_opt = self.compact_pending_level;
+                self.compact_pending_level = null;
+            }
+            if (lv_opt) |lv| {
+                self.compaction_mu.lockUncancelable(self.io);
+                self.compactLevelCompactionLocked(lv) catch {};
+                self.compaction_mu.unlock(self.io);
+            }
+        }
+    }
+
+    fn scheduleCompaction(self: *LSMTree, level: usize) void {
+        if (self.compact_thread != null) {
+            self.compact_mu.lockUncancelable(self.io);
+            if (self.compact_pending_level == null or level < self.compact_pending_level.?) {
+                self.compact_pending_level = level;
+                self.compact_cond.signal(self.io);
+            }
+            self.compact_mu.unlock(self.io);
+        } else {
+            self.compaction_mu.lockUncancelable(self.io);
+            self.compactLevelCompactionLocked(level) catch {};
+            self.compaction_mu.unlock(self.io);
         }
     }
 
@@ -593,6 +651,9 @@ pub const LSMTree = struct {
         }
         self.snapshots.deinit();
         self.gq_waiters.deinit(self.allocator);
+        self.wal_entries_scratch.deinit(self.allocator);
+        self.wal_enc_scratch.deinit(self.allocator);
+        self.mem_batch_scratch.deinit(self.allocator);
         if (self.imm) |im| im.deinit();
         self.mem.deinit();
         self.block_cache.deinit();
@@ -602,7 +663,7 @@ pub const LSMTree = struct {
     }
 
     pub fn close(self: *LSMTree) !void {
-        // Stop background worker first (draining any immutable memtable)
+        // Stop background flush & compaction workers cleanly
         {
             self.bg_mu.lockUncancelable(self.io);
             self.bg_stop = true;
@@ -614,21 +675,44 @@ pub const LSMTree = struct {
             self.bg_thread = null;
         }
         {
+            self.compact_mu.lockUncancelable(self.io);
+            self.compact_stop = true;
+            self.compact_cond.broadcast(self.io);
+            self.compact_mu.unlock(self.io);
+        }
+        if (self.compact_thread) |th| {
+            th.join();
+            self.compact_thread = null;
+        }
+        {
+            self.flush_mu.lockUncancelable(self.io);
+            defer self.flush_mu.unlock(self.io);
+            if (self.imm != null) {
+                _ = try self.flushImmutableFlushLocked();
+            }
+        }
+        var need_final_flush = false;
+        {
             self.write_mu.lockUncancelable(self.io);
             defer self.write_mu.unlock(self.io);
             if (self.closed) return;
 
-            if (self.imm != null) {
-                try self.flushImmutableLocked();
-            }
             if (self.mem.count() > 0 and (self.opts.sync_on_close or self.opts.disable_wal)) {
-                try self.flushLocked();
+                try self.freezeMemtableLocked();
+                need_final_flush = true;
             } else if (self.wal) |*w| {
                 if (!self.opts.disable_wal_sync) {
                     try w.sync();
+                } else {
+                    try w.flush();
                 }
             }
             self.closed = true;
+        }
+        if (need_final_flush) {
+            self.flush_mu.lockUncancelable(self.io);
+            defer self.flush_mu.unlock(self.io);
+            _ = try self.flushImmutableFlushLocked();
         }
         const alloc = self.allocator;
         self.deinitResources();
@@ -713,7 +797,7 @@ pub const LSMTree = struct {
         }
 
         if (max_file_num == std.math.maxInt(u64)) return error.FileNumbersExhausted;
-        self.file_num = max_file_num + 1;
+        self.file_num.store(max_file_num + 1, .release);
 
         // Replay WAL files in ascending numeric order
         std.mem.sort(u64, wal_nums.items, {}, std.sort.asc(u64));
@@ -748,7 +832,7 @@ pub const LSMTree = struct {
         // Durability before unlinking old WALs
         if (replayed_any and self.mem.count() > 0) {
             if (self.opts.disable_wal or self.opts.disable_wal_sync) {
-                try self.flushLocked();
+                try self.flush();
             } else {
                 const new_wal_num = try self.allocFileNum();
                 var new_wal = try wal_mod.WalWriter.create(self.io, self.dir, new_wal_num, self.opts.disable_wal_sync);
@@ -779,9 +863,8 @@ pub const LSMTree = struct {
     }
 
     fn allocFileNum(self: *LSMTree) !u64 {
-        if (self.file_num == std.math.maxInt(u64)) return error.FileNumbersExhausted;
-        const n = self.file_num;
-        self.file_num += 1;
+        const n = self.file_num.fetchAdd(1, .acq_rel);
+        if (n == std.math.maxInt(u64)) return error.FileNumbersExhausted;
         return n;
     }
 
@@ -910,23 +993,31 @@ pub const LSMTree = struct {
     }
 
     pub fn put(self: *LSMTree, key: []const u8, value: []const u8) !u64 {
-        return self.writeBatchInternal(&[_]Mutation{.{ .op_type = .value, .key = key, .value = value }}, false);
+        return self.writeBatchInternal(&[_]Mutation{.{ .op_type = .value, .key = key, .value = value }}, false, null);
     }
 
     pub fn delete(self: *LSMTree, key: []const u8) !u64 {
-        return self.writeBatchInternal(&[_]Mutation{.{ .op_type = .delete, .key = key }}, false);
+        return self.writeBatchInternal(&[_]Mutation{.{ .op_type = .delete, .key = key }}, false, null);
     }
 
     pub fn deleteRange(self: *LSMTree, start: []const u8, end: []const u8, no_wal: bool) !u64 {
-        return self.writeBatchInternal(&[_]Mutation{.{ .op_type = .range_delete, .key = start, .value = end, .no_wal = no_wal }}, false);
+        return self.writeBatchInternal(&[_]Mutation{.{ .op_type = .range_delete, .key = start, .value = end, .no_wal = no_wal }}, false, null);
     }
 
     pub fn writeBatch(self: *LSMTree, mutations: []const Mutation) !u64 {
-        return self.writeBatchInternal(mutations, true);
+        return self.writeBatchInternal(mutations, true, null);
     }
 
     pub fn writeBatchNoSync(self: *LSMTree, mutations: []const Mutation) !u64 {
-        return self.writeBatchInternal(mutations, false);
+        return self.writeBatchInternal(mutations, false, null);
+    }
+
+    /// Linearizable single-row unique INSERT participating in the group-commit queue.
+    /// Caller pre-checked that `key` did not exist at `precheck_snap`; under `write_mu`,
+    /// this verifies no concurrent write inserted `key` after `precheck_snap`.
+    pub fn writeInsertUnique(self: *LSMTree, key: []const u8, value: []const u8, no_wal: bool, precheck_snap: u64) !u64 {
+        const muts = [_]Mutation{.{ .op_type = .value, .key = key, .value = value, .no_wal = no_wal }};
+        return self.writeBatchInternal(&muts, true, precheck_snap);
     }
 
     pub fn enableChangeLog(self: *LSMTree, source_id: []const u8) !void {
@@ -946,37 +1037,83 @@ pub const LSMTree = struct {
             .{ .op_type = .value, .key = changelog.key_change_log_header, .value = hdr_json },
             .{ .op_type = .value, .key = changelog.key_change_sequence, .value = &seq_buf },
         };
-        _ = try self.writeBatchLocked(&muts, true, false);
+        var need_sync_flush = false;
+        _ = try self.writeBatchLocked(&muts, true, false, null, &need_sync_flush);
         self.change_log_enabled = true;
         self.change_seq = 0;
     }
 
+    fn hasConcurrentDuplicateLocked(
+        self: *LSMTree,
+        key: []const u8,
+        precheck_snap: u64,
+        base_seq: u64,
+        batch_so_far: []const memtable_mod.MemTable.BatchItem,
+    ) !bool {
+        for (batch_so_far) |bi| {
+            if (bi.ik.op_type == .value and std.mem.eql(u8, bi.ik.user_key, key)) return true;
+        }
+        if (base_seq <= precheck_snap) return false;
+        if (precheck_snap >= self.mem_min_seq) {
+            const mr = self.mem.exists(key, base_seq);
+            if (mr.found and mr.seq > precheck_snap) {
+                return !mr.deleted and mr.range_del_seq <= mr.seq;
+            }
+            return false;
+        }
+        return self.existsWithSlot(key, base_seq, null);
+    }
+
     /// Group-commit write queue: concurrent callers coalesce into a single WAL write + single fsync!
-    fn writeBatchInternal(self: *LSMTree, mutations: []const Mutation, sync_wal: bool) !u64 {
+    fn writeBatchInternal(self: *LSMTree, mutations: []const Mutation, sync_wal: bool, require_absent_since: ?u64) !u64 {
         var waiter = GroupCommitWaiter{
             .mutations = mutations,
             .sync_wal = sync_wal,
             .record_cdc = self.change_log_enabled,
+            .require_absent_since = require_absent_since,
         };
 
         self.gq_mu.lockUncancelable(self.io);
         if (self.gq_writer_active) {
             self.gq_waiters.append(self.allocator, &waiter) catch {
                 self.gq_mu.unlock(self.io);
-                self.write_mu.lockUncancelable(self.io);
-                defer self.write_mu.unlock(self.io);
-                return self.writeBatchLocked(mutations, sync_wal, self.change_log_enabled);
+                var need_sync_flush = false;
+                const seq = blk: {
+                    self.write_mu.lockUncancelable(self.io);
+                    defer self.write_mu.unlock(self.io);
+                    break :blk try self.writeBatchLocked(mutations, sync_wal, self.change_log_enabled, require_absent_since, &need_sync_flush);
+                };
+                if (need_sync_flush) self.flush() catch {};
+                return seq;
             };
-            while (!waiter.done and !waiter.is_leader) {
-                waiter.cond.wait(self.io, &self.gq_mu) catch {};
-            }
-            const completed_as_follower = waiter.done;
             self.gq_mu.unlock(self.io);
-            if (completed_as_follower) {
+
+            // Adaptive spin-wait: avoids kernel futex sleep/wake (~25 us) when group commit finishes in ~2-5 us!
+            var spins: usize = 0;
+            while (spins < 4096) : (spins += 1) {
+                if (waiter.state.load(.acquire) != 0) break;
+                std.atomic.spinLoopHint();
+            }
+            var st = waiter.state.load(.acquire);
+            if (st == 0) {
+                self.gq_mu.lockUncancelable(self.io);
+                st = waiter.state.load(.acquire);
+                if (st == 0) {
+                    waiter.sleeping = true;
+                    while (true) {
+                        st = waiter.state.load(.acquire);
+                        if (st != 0) break;
+                        waiter.cond.wait(self.io, &self.gq_mu) catch {};
+                    }
+                    waiter.sleeping = false;
+                }
+                self.gq_mu.unlock(self.io);
+            }
+            if (st == 1) {
                 if (waiter.err) |e| return e;
                 return waiter.seq;
             }
-            // Otherwise we were handed leadership explicitly (`gq_writer_active` remains true)!
+            // st == 2: we were handed leadership explicitly (`gq_writer_active` remains true)!
         } else {
             self.gq_writer_active = true;
             self.gq_mu.unlock(self.io);
@@ -986,132 +1123,171 @@ pub const LSMTree = struct {
         self.write_mu.lockUncancelable(self.io);
         var my_err: ?anyerror = null;
         var my_seq: u64 = 0;
+        var need_sync_flush = false;
 
-        // Drain any queued waiters to coalesce into one fsync
-        var followers: std.ArrayList(*GroupCommitWaiter) = .empty;
-        defer followers.deinit(self.allocator);
+        // Drain any queued waiters to coalesce into one WAL write + one memtable batch + one optional fsync
+        var stack_followers: [64]*GroupCommitWaiter = undefined;
+        var heap_followers: std.ArrayList(*GroupCommitWaiter) = .empty;
+        defer heap_followers.deinit(self.allocator);
+        var followers: []*GroupCommitWaiter = stack_followers[0..0];
         {
             self.gq_mu.lockUncancelable(self.io);
             defer self.gq_mu.unlock(self.io);
-            if (self.gq_waiters.items.len > 0) {
-                followers.appendSlice(self.allocator, self.gq_waiters.items) catch {};
-                self.gq_waiters.clearRetainingCapacity();
+            const n = self.gq_waiters.items.len;
+            if (n > 0) {
+                if (n <= stack_followers.len) {
+                    @memcpy(stack_followers[0..n], self.gq_waiters.items);
+                    followers = stack_followers[0..n];
+                    self.gq_waiters.clearRetainingCapacity();
+                } else {
+                    if (heap_followers.appendSlice(self.allocator, self.gq_waiters.items)) |_| {
+                        followers = heap_followers.items;
+                        self.gq_waiters.clearRetainingCapacity();
+                    } else |_| {}
+                }
             }
         }
 
-        if (followers.items.len == 0) {
-            my_seq = self.writeBatchLocked(mutations, sync_wal, self.change_log_enabled) catch |e| blk: {
+        if (followers.len == 0) {
+            my_seq = self.writeBatchLocked(mutations, sync_wal, self.change_log_enabled, require_absent_since, &need_sync_flush) catch |e| blk: {
                 my_err = e;
                 break :blk 0;
             };
         } else if (!self.change_log_enabled and !self.closed) {
-            // Coalesced group commit: ONE WAL batch record + ONE memtable install + ONE optional fsync!
+            // Coalesced group commit: ONE WAL batch record + ONE memtable putBatch + ONE optional fsync!
             var any_sync = sync_wal;
             var total_muts: usize = mutations.len;
-            for (followers.items) |fw| {
+            for (followers) |fw| {
                 if (fw.sync_wal) any_sync = true;
                 total_muts += fw.mutations.len;
             }
             const base_seq = self.seq_num.load(.acquire);
             if (base_seq + total_muts > key_mod.max_sequence_number) {
                 my_err = error.SequenceExhausted;
-                for (followers.items) |fw| fw.err = error.SequenceExhausted;
+                for (followers) |fw| fw.err = error.SequenceExhausted;
             } else {
-                var wal_entries: std.ArrayList(wal_mod.WalEntry) = .empty;
-                defer wal_entries.deinit(self.allocator);
-                wal_entries.ensureTotalCapacity(self.allocator, total_muts) catch {};
+                var group_err: ?anyerror = null;
+                self.wal_entries_scratch.clearRetainingCapacity();
+                self.mem_batch_scratch.clearRetainingCapacity();
+                self.wal_entries_scratch.ensureTotalCapacity(self.allocator, total_muts) catch |e| {
+                    group_err = e;
+                };
+                if (group_err == null) {
+                    self.mem_batch_scratch.ensureTotalCapacity(self.allocator, total_muts) catch |e| {
+                        group_err = e;
+                    };
+                }
 
                 var next_seq = base_seq;
-                for (mutations) |m| {
-                    next_seq += 1;
-                    if (!m.no_wal) wal_entries.appendAssumeCapacity(.{ .op_type = m.op_type, .key = m.key, .value = m.value, .seq = next_seq });
-                }
-                my_seq = next_seq;
-                for (followers.items) |fw| {
-                    for (fw.mutations) |m| {
-                        next_seq += 1;
-                        if (!m.no_wal) wal_entries.appendAssumeCapacity(.{ .op_type = m.op_type, .key = m.key, .value = m.value, .seq = next_seq });
-                    }
-                    fw.seq = next_seq;
-                }
-
-                var group_err: ?anyerror = null;
-                if (!self.opts.disable_wal and wal_entries.items.len > 0) {
-                    if (self.wal == null) {
-                        if (self.allocFileNum()) |wn| {
-                            self.wal = wal_mod.WalWriter.create(self.io, self.dir, wn, self.opts.disable_wal_sync) catch |e| blk: {
-                                group_err = e;
-                                break :blk null;
+                if (group_err == null) {
+                    var leader_ok = true;
+                    if (require_absent_since) |pre_snap| {
+                        if (mutations.len == 1) {
+                            const dup = self.hasConcurrentDuplicateLocked(mutations[0].key, pre_snap, base_seq, self.mem_batch_scratch.items) catch |e| blk: {
+                                my_err = e;
+                                leader_ok = false;
+                                break :blk false;
                             };
-                        } else |e| {
-                            group_err = e;
+                            if (dup) {
+                                my_err = error.PrimaryKeyViolation;
+                                leader_ok = false;
+                            }
                         }
                     }
-                    if (group_err == null) {
-                        if (wal_mod.encodeBatchRecord(self.allocator, wal_entries.items)) |enc| {
-                            defer self.allocator.free(enc);
-                            self.wal.?.addRecord(enc) catch |e| {
+                    if (leader_ok) {
+                        for (mutations) |m| {
+                            next_seq += 1;
+                            if (!m.no_wal) self.wal_entries_scratch.appendAssumeCapacity(.{ .op_type = m.op_type, .key = m.key, .value = m.value, .seq = next_seq });
+                            self.mem_batch_scratch.appendAssumeCapacity(.{ .ik = .{ .user_key = m.key, .seq = next_seq, .op_type = m.op_type }, .value = m.value });
+                        }
+                        my_seq = next_seq;
+                    }
+                    for (followers) |fw| {
+                        var fw_ok = true;
+                        if (fw.require_absent_since) |pre_snap| {
+                            if (fw.mutations.len == 1) {
+                                const dup = self.hasConcurrentDuplicateLocked(fw.mutations[0].key, pre_snap, base_seq, self.mem_batch_scratch.items) catch |e| blk: {
+                                    fw.err = e;
+                                    fw_ok = false;
+                                    break :blk false;
+                                };
+                                if (dup) {
+                                    fw.err = error.PrimaryKeyViolation;
+                                    fw_ok = false;
+                                }
+                            }
+                        }
+                        if (!fw_ok) continue;
+                        for (fw.mutations) |m| {
+                            next_seq += 1;
+                            if (!m.no_wal) self.wal_entries_scratch.appendAssumeCapacity(.{ .op_type = m.op_type, .key = m.key, .value = m.value, .seq = next_seq });
+                            self.mem_batch_scratch.appendAssumeCapacity(.{ .ik = .{ .user_key = m.key, .seq = next_seq, .op_type = m.op_type }, .value = m.value });
+                        }
+                        fw.seq = next_seq;
+                    }
+                }
+
+                if (group_err == null and self.mem_batch_scratch.items.len > 0) {
+                    if (!self.opts.disable_wal and self.wal_entries_scratch.items.len > 0) {
+                        if (self.wal == null) {
+                            if (self.allocFileNum()) |wn| {
+                                self.wal = wal_mod.WalWriter.create(self.io, self.dir, wn, self.opts.disable_wal_sync) catch |e| blk: {
+                                    group_err = e;
+                                    break :blk null;
+                                };
+                            } else |e| {
+                                group_err = e;
+                            }
+                        }
+                        if (group_err == null) {
+                            wal_mod.encodeBatchRecordInto(&self.wal_enc_scratch, self.allocator, self.wal_entries_scratch.items) catch |e| {
                                 group_err = e;
                             };
                             if (group_err == null) {
-                                _ = self.wal_records.fetchAdd(1, .monotonic);
-                                if (any_sync and !self.opts.disable_wal_sync) {
-                                    self.wal.?.sync() catch |e| {
-                                        group_err = e;
-                                    };
-                                    _ = self.wal_syncs.fetchAdd(1, .monotonic);
+                                self.wal.?.addRecord(self.wal_enc_scratch.items) catch |e| {
+                                    group_err = e;
+                                };
+                                if (group_err == null) {
+                                    _ = self.wal_records.fetchAdd(1, .monotonic);
+                                    if (any_sync and !self.opts.disable_wal_sync) {
+                                        self.wal.?.sync() catch |e| {
+                                            group_err = e;
+                                        };
+                                        _ = self.wal_syncs.fetchAdd(1, .monotonic);
+                                    }
                                 }
                             }
-                        } else |e| {
-                            group_err = e;
                         }
+                    }
+
+                    if (group_err == null) {
+                        self.mem.putBatch(self.mem_batch_scratch.items) catch |e| {
+                            group_err = e;
+                        };
                     }
                 }
 
                 if (group_err) |e| {
-                    my_err = e;
-                    for (followers.items) |fw| fw.err = e;
-                } else {
-                    var ins_seq = base_seq;
-                    for (mutations) |m| {
-                        ins_seq += 1;
-                        self.mem.put(.{ .user_key = m.key, .seq = ins_seq, .op_type = m.op_type }, m.value) catch |e| {
-                            my_err = e;
-                            break;
-                        };
-                    }
-                    for (followers.items) |fw| {
-                        for (fw.mutations) |m| {
-                            ins_seq += 1;
-                            self.mem.put(.{ .user_key = m.key, .seq = ins_seq, .op_type = m.op_type }, m.value) catch |e| {
-                                fw.err = e;
-                                break;
-                            };
-                        }
-                    }
-                    self.seq_num.store(ins_seq, .release);
-
-                    if (self.mem.approximateSize() >= self.opts.write_buffer_size) {
-                        if (self.bg_thread != null and self.imm == null) {
-                            self.freezeMemtableLocked() catch {};
-                        } else {
-                            if (self.imm != null) self.flushImmutableLocked() catch {};
-                            self.flushLocked() catch {};
-                        }
-                    }
+                    if (my_err == null) my_err = e;
+                    for (followers) |fw| if (fw.err == null) {
+                        fw.err = e;
+                    };
+                } else if (next_seq > base_seq) {
+                    self.seq_num.store(next_seq, .release);
+                    self.maybeTriggerFlushLocked(&need_sync_flush);
                 }
             }
         } else {
             var any_sync = sync_wal;
-            for (followers.items) |fw| if (fw.sync_wal) {
+            for (followers) |fw| if (fw.sync_wal) {
                 any_sync = true;
             };
-            my_seq = self.writeBatchLocked(mutations, false, self.change_log_enabled) catch |e| blk: {
+            my_seq = self.writeBatchLocked(mutations, false, self.change_log_enabled, require_absent_since, &need_sync_flush) catch |e| blk: {
                 my_err = e;
                 break :blk 0;
             };
-            for (followers.items) |fw| {
-                fw.seq = self.writeBatchLocked(fw.mutations, false, fw.record_cdc) catch |e| blk: {
+            for (followers) |fw| {
+                fw.seq = self.writeBatchLocked(fw.mutations, false, fw.record_cdc, fw.require_absent_since, &need_sync_flush) catch |e| blk: {
                     fw.err = e;
                     break :blk 0;
                 };
@@ -1120,7 +1296,7 @@ pub const LSMTree = struct {
                 if (self.wal) |*w| {
                     w.sync() catch |e| {
                         if (my_err == null) my_err = e;
-                        for (followers.items) |fw| if (fw.err == null) {
+                        for (followers) |fw| if (fw.err == null) {
                             fw.err = e;
                         };
                     };
@@ -1130,31 +1306,70 @@ pub const LSMTree = struct {
         }
         self.write_mu.unlock(self.io);
 
-        // Wake followers and hand off leadership cleanly if more waiters arrived
+        // Wake followers and hand off leadership cleanly (zero syscalls when waiters are spinning!)
         {
             self.gq_mu.lockUncancelable(self.io);
             defer self.gq_mu.unlock(self.io);
-            for (followers.items) |fw| {
-                fw.done = true;
-                fw.cond.signal(self.io);
+            for (followers) |fw| {
+                if (fw.sleeping) {
+                    fw.state.store(1, .release);
+                    fw.cond.signal(self.io);
+                } else {
+                    // Spinning follower may exit & pop its stack frame immediately after store!
+                    fw.state.store(1, .release);
+                }
             }
             if (self.gq_waiters.items.len > 0) {
                 // Keep `gq_writer_active = true` and explicitly promote the oldest waiter to leader
                 const next_w = self.gq_waiters.orderedRemove(0);
-                next_w.is_leader = true;
-                next_w.cond.signal(self.io);
+                if (next_w.sleeping) {
+                    next_w.state.store(2, .release);
+                    next_w.cond.signal(self.io);
+                } else {
+                    next_w.state.store(2, .release);
+                }
             } else {
                 self.gq_writer_active = false;
             }
+        }
+
+        if (need_sync_flush) {
+            self.flush() catch {};
         }
 
         if (my_err) |e| return e;
         return my_seq;
     }
 
-    fn writeBatchLocked(self: *LSMTree, mutations: []const Mutation, sync_wal: bool, record_cdc: bool) !u64 {
+    fn maybeTriggerFlushLocked(self: *LSMTree, need_sync_flush: *bool) void {
+        if (self.mem.approximateSize() < self.opts.write_buffer_size) return;
+        if (self.bg_thread != null) {
+            // Wait only if a previous imm is still flushing (backgroundWorker NEVER locks write_mu!)
+            self.bg_mu.lockUncancelable(self.io);
+            while (self.bg_has_imm and !self.bg_stop) {
+                self.bg_cond.wait(self.io, &self.bg_mu) catch break;
+            }
+            self.bg_mu.unlock(self.io);
+            if (self.imm == null) {
+                self.freezeMemtableLocked() catch {};
+            }
+        } else {
+            need_sync_flush.* = true;
+        }
+    }
+
+    fn writeBatchLocked(self: *LSMTree, mutations: []const Mutation, sync_wal: bool, record_cdc: bool, require_absent_since: ?u64, need_sync_flush: *bool) !u64 {
         if (self.closed) return error.DatabaseClosed;
         if (mutations.len == 0) return self.currentSequence();
+
+        if (require_absent_since) |pre_snap| {
+            if (mutations.len == 1) {
+                const cur_seq = self.seq_num.load(.acquire);
+                if (try self.hasConcurrentDuplicateLocked(mutations[0].key, pre_snap, cur_seq, &.{})) {
+                    return error.PrimaryKeyViolation;
+                }
+            }
+        }
 
         // Optional CDC record assembly (captured atomically in the same WAL record & sequence batch)
         var extra_muts: std.ArrayList(Mutation) = .empty;
@@ -1213,41 +1428,50 @@ pub const LSMTree = struct {
         const base_seq = self.currentSequence();
         if (base_seq + total_count > key_mod.max_sequence_number) return error.SequenceExhausted;
 
-        // Build WAL entries for non-NoWAL mutations
-        var wal_entries: std.ArrayList(wal_mod.WalEntry) = .empty;
-        defer wal_entries.deinit(self.allocator);
+        // Reuse scratch buffers for WAL + MemTable batch (zero per-batch heap allocations!)
+        self.wal_entries_scratch.clearRetainingCapacity();
+        self.mem_batch_scratch.clearRetainingCapacity();
+        try self.wal_entries_scratch.ensureTotalCapacity(self.allocator, total_count);
+        try self.mem_batch_scratch.ensureTotalCapacity(self.allocator, total_count);
 
         var next_seq = base_seq;
         for (mutations) |m| {
             next_seq += 1;
             if (!m.no_wal) {
-                try wal_entries.append(self.allocator, .{
+                self.wal_entries_scratch.appendAssumeCapacity(.{
                     .op_type = m.op_type,
                     .key = m.key,
                     .value = m.value,
                     .seq = next_seq,
                 });
             }
+            self.mem_batch_scratch.appendAssumeCapacity(.{
+                .ik = .{ .user_key = m.key, .seq = next_seq, .op_type = m.op_type },
+                .value = m.value,
+            });
         }
         for (extra_muts.items) |m| {
             next_seq += 1;
-            try wal_entries.append(self.allocator, .{
+            self.wal_entries_scratch.appendAssumeCapacity(.{
                 .op_type = m.op_type,
                 .key = m.key,
                 .value = m.value,
                 .seq = next_seq,
             });
+            self.mem_batch_scratch.appendAssumeCapacity(.{
+                .ik = .{ .user_key = m.key, .seq = next_seq, .op_type = m.op_type },
+                .value = m.value,
+            });
         }
 
         // Write WAL
-        if (!self.opts.disable_wal and wal_entries.items.len > 0) {
+        if (!self.opts.disable_wal and self.wal_entries_scratch.items.len > 0) {
             if (self.wal == null) {
                 const wn = try self.allocFileNum();
                 self.wal = try wal_mod.WalWriter.create(self.io, self.dir, wn, self.opts.disable_wal_sync);
             }
-            const enc = try wal_mod.encodeBatchRecord(self.allocator, wal_entries.items);
-            defer self.allocator.free(enc);
-            try self.wal.?.addRecord(enc);
+            try wal_mod.encodeBatchRecordInto(&self.wal_enc_scratch, self.allocator, self.wal_entries_scratch.items);
+            try self.wal.?.addRecord(self.wal_enc_scratch.items);
             _ = self.wal_records.fetchAdd(1, .monotonic);
             if (sync_wal and !self.opts.disable_wal_sync) {
                 try self.wal.?.sync();
@@ -1255,29 +1479,12 @@ pub const LSMTree = struct {
             }
         }
 
-        // Insert into MemTable and advance published sequence
-        var ins_seq = base_seq;
-        for (mutations) |m| {
-            ins_seq += 1;
-            try self.mem.put(.{ .user_key = m.key, .seq = ins_seq, .op_type = m.op_type }, m.value);
-        }
-        for (extra_muts.items) |m| {
-            ins_seq += 1;
-            try self.mem.put(.{ .user_key = m.key, .seq = ins_seq, .op_type = m.op_type }, m.value);
-        }
+        // Insert entire batch into MemTable under ONE lock acquisition and publish sequence!
+        try self.mem.putBatch(self.mem_batch_scratch.items);
+        self.seq_num.store(next_seq, .release);
 
-        self.seq_num.store(ins_seq, .release);
-
-        // Trigger background immutable-memtable flush if memtable exceeds write_buffer_size
-        if (self.mem.approximateSize() >= self.opts.write_buffer_size) {
-            if (self.bg_thread != null and self.imm == null) {
-                try self.freezeMemtableLocked();
-            } else {
-                if (self.imm != null) try self.flushImmutableLocked();
-                try self.flushLocked();
-            }
-        }
-        return ins_seq;
+        self.maybeTriggerFlushLocked(need_sync_flush);
+        return next_seq;
     }
 
     fn freezeMemtableLocked(self: *LSMTree) !void {
@@ -1301,22 +1508,33 @@ pub const LSMTree = struct {
             self.imm = self.mem;
             self.imm_wal_num = old_wal_num;
             self.mem = new_mem;
+            self.mem_min_seq = self.seq_num.load(.acquire);
         }
 
         self.bg_mu.lockUncancelable(self.io);
-        self.bg_cond.signal(self.io);
+        self.bg_has_imm = true;
+        self.bg_cond.broadcast(self.io);
         self.bg_mu.unlock(self.io);
     }
 
-    fn flushImmutableLocked(self: *LSMTree) !void {
+    /// Runs under `flush_mu` ONLY (never blocks foreground WAL/MemTable writes OR L0->L1 compactions!).
+    /// Returns true if L0 file count reached `compaction_l0_trigger`.
+    fn flushImmutableFlushLocked(self: *LSMTree) !bool {
         const im = blk: {
             self.mu.lockSharedUncancelable(self.io);
             defer self.mu.unlockShared(self.io);
             break :blk self.imm;
-        } orelse return;
+        } orelse {
+            self.bg_mu.lockUncancelable(self.io);
+            self.bg_has_imm = false;
+            self.bg_cond.broadcast(self.io);
+            self.bg_mu.unlock(self.io);
+            return false;
+        };
 
-        const entries = try im.snapshotSortedEntries(self.allocator);
-        defer memtable_mod.freeEntries(self.allocator, entries);
+        // Zero-copy borrowed sorted view of immutable memtable arena!
+        const entries = try im.snapshotBorrowedSorted(self.allocator);
+        defer self.allocator.free(entries);
         if (entries.len == 0) {
             self.lockStructuralExclusive();
             if (self.imm) |imm_ptr| {
@@ -1325,7 +1543,11 @@ pub const LSMTree = struct {
             }
             self.imm_wal_num = null;
             self.unlockStructuralExclusive();
-            return;
+            self.bg_mu.lockUncancelable(self.io);
+            self.bg_has_imm = false;
+            self.bg_cond.broadcast(self.io);
+            self.bg_mu.unlock(self.io);
+            return false;
         }
 
         const sst_num = try self.allocFileNum();
@@ -1371,6 +1593,7 @@ pub const LSMTree = struct {
         errdefer reader.deinit();
 
         var old_wal: ?u64 = null;
+        var l0_count: usize = 0;
         {
             self.lockStructuralExclusive();
             defer self.unlockStructuralExclusive();
@@ -1390,22 +1613,95 @@ pub const LSMTree = struct {
             }
             old_wal = self.imm_wal_num;
             self.imm_wal_num = null;
+            l0_count = self.levels[0].items.len;
         }
+        // Wake any foreground writer waiting to freeze its next memtable!
+        self.bg_mu.lockUncancelable(self.io);
+        self.bg_has_imm = false;
+        self.bg_cond.broadcast(self.io);
+        self.bg_mu.unlock(self.io);
+
         if (old_wal) |wn| {
             var name_buf: [64]u8 = undefined;
             const name = try std.fmt.bufPrint(&name_buf, "WAL-{d}.log", .{wn});
             self.dir.deleteFile(self.io, name) catch {};
         }
         _ = self.completed_flushes.fetchAdd(1, .monotonic);
+        return l0_count >= self.opts.compaction_l0_trigger;
+    }
 
-        const l0_count = blk: {
+    /// Zero-allocation existence check using session's lock-free reader slot, MemTable O(1) tail fast-reject,
+    /// and SSTable min/max + Bloom filter + pinned binary search.
+    pub fn existsWithSlot(self: *LSMTree, user_key: []const u8, snapshot_in: u64, reader_slot: ?usize) !bool {
+        var used_slot = false;
+        if (reader_slot) |sidx| {
+            self.reader_slots[sidx].active.store(1, .seq_cst);
+            if (self.writer_waiting.load(.seq_cst) == 0) {
+                used_slot = true;
+            } else {
+                self.reader_slots[sidx].active.store(0, .release);
+                self.mu.lockSharedUncancelable(self.io);
+            }
+        } else {
             self.mu.lockSharedUncancelable(self.io);
-            defer self.mu.unlockShared(self.io);
-            break :blk self.levels[0].items.len;
-        };
-        if (l0_count >= self.opts.compaction_l0_trigger) {
-            try self.compactLevelLocked(0);
         }
+        defer {
+            if (used_slot) {
+                self.reader_slots[reader_slot.?].active.store(0, .release);
+            } else {
+                self.mu.unlockShared(self.io);
+            }
+        }
+
+        const snap = @min(snapshot_in, self.seq_num.load(.acquire));
+        var best_found = false;
+        var best_deleted = false;
+        var best_seq: u64 = 0;
+        var best_range_seq: u64 = 0;
+
+        if (self.mem.count() > 0) {
+            const mr = self.mem.exists(user_key, snap);
+            if (mr.range_del_seq > best_range_seq) best_range_seq = mr.range_del_seq;
+            if (mr.found) {
+                best_found = true;
+                best_deleted = mr.deleted;
+                best_seq = mr.seq;
+            }
+        }
+        if (self.imm) |im| {
+            const ir = im.exists(user_key, snap);
+            if (ir.range_del_seq > best_range_seq) best_range_seq = ir.range_del_seq;
+            if (ir.found and (!best_found or ir.seq > best_seq)) {
+                best_found = true;
+                best_deleted = ir.deleted;
+                best_seq = ir.seq;
+            }
+        }
+
+        for (0..options_mod.max_levels) |lv| {
+            const files = self.levels[lv].items;
+            var i: usize = files.len;
+            while (i > 0) {
+                i -= 1;
+                const fm = &files[i];
+                if (best_found and fm.max_seq <= best_seq and !fm.has_range_deletes) continue;
+                if (!fm.has_range_deletes) {
+                    if (std.mem.order(u8, user_key, fm.smallest.user_key) == .lt or
+                        std.mem.order(u8, user_key, fm.largest.user_key) == .gt) continue;
+                }
+                const reader = self.readers.get(fm.number) orelse continue;
+                const tr = try reader.exists(user_key, snap, self.block_cache);
+                if (tr.range_del_seq > best_range_seq) best_range_seq = tr.range_del_seq;
+                if (tr.found and (!best_found or tr.seq > best_seq)) {
+                    best_found = true;
+                    best_deleted = tr.deleted;
+                    best_seq = tr.seq;
+                }
+            }
+        }
+
+        if (!best_found or best_deleted or best_range_seq > best_seq) return false;
+        return true;
     }
 
     pub fn get(self: *LSMTree, allocator: std.mem.Allocator, user_key: []const u8) !?[]u8 {
@@ -1512,13 +1808,8 @@ pub const LSMTree = struct {
         }
 
         if (trigger_seek_level) |slv| {
-            if (self.bg_thread != null) {
-                self.bg_mu.lockUncancelable(self.io);
-                if (self.bg_pending_seek_level == null) {
-                    self.bg_pending_seek_level = slv;
-                    self.bg_cond.signal(self.io);
-                }
-                self.bg_mu.unlock(self.io);
+            if (self.compact_thread != null) {
+                self.scheduleCompaction(slv);
             }
         }
 
@@ -1626,13 +1917,8 @@ pub const LSMTree = struct {
         }
 
         if (trigger_seek_level) |slv| {
-            if (self.bg_thread != null) {
-                self.bg_mu.lockUncancelable(self.io);
-                if (self.bg_pending_seek_level == null) {
-                    self.bg_pending_seek_level = slv;
-                    self.bg_cond.signal(self.io);
-                }
-                self.bg_mu.unlock(self.io);
+            if (self.compact_thread != null) {
+                self.scheduleCompaction(slv);
             }
         }
 
@@ -2062,130 +2348,53 @@ pub const LSMTree = struct {
     }
 
     pub fn flush(self: *LSMTree) !void {
-        self.write_mu.lockUncancelable(self.io);
-        defer self.write_mu.unlock(self.io);
-        if (self.imm != null) try self.flushImmutableLocked();
-        try self.flushLocked();
-    }
-
-    fn flushLocked(self: *LSMTree) !void {
-        if (self.mem.count() == 0) return;
-
-        const entries = try self.mem.snapshotSortedEntries(self.allocator);
-        defer memtable_mod.freeEntries(self.allocator, entries);
-        if (entries.len == 0) return;
-
-        const sst_num = try self.allocFileNum();
-        const codec = self.opts.effectiveCompression(0);
-
-        var writer = try sstable_mod.SSTableWriter.create(
-            self.allocator,
-            self.io,
-            self.dir,
-            sst_num,
-            self.effective_page_size,
-            codec,
-            self.opts.bloom_bits_per_key,
-        );
-        defer writer.deinit();
-
-        const oldest_snap = blk: {
-            self.mu.lockSharedUncancelable(self.io);
-            defer self.mu.unlockShared(self.io);
-            break :blk self.oldestSnapshotLocked();
-        };
-
-        var prev_uk: ?[]const u8 = null;
-        var kept_le_oldest = false;
-        for (entries) |e| {
-            if (e.op_type == .range_delete) {
-                try writer.add(e.internalKey(), e.value);
-                continue;
-            }
-            if (prev_uk == null or !std.mem.eql(u8, prev_uk.?, e.user_key)) {
-                prev_uk = e.user_key;
-                kept_le_oldest = false;
-            }
-            if (e.seq > oldest_snap) {
-                try writer.add(e.internalKey(), e.value);
-            } else if (!kept_le_oldest) {
-                try writer.add(e.internalKey(), e.value);
-                kept_le_oldest = true;
-            }
-        }
-
-        var info = try writer.finish(!self.opts.disable_wal_sync);
-        defer info.deinit(self.allocator);
-
-        const reader = try sstable_mod.SSTableReader.open(self.allocator, self.io, self.dir, sst_num);
-        errdefer reader.deinit();
-
-        const new_mem = try memtable_mod.MemTable.create(self.allocator, self.io, self.opts.hash_memtable);
-        errdefer new_mem.deinit();
-
-        var old_wal_num: ?u64 = null;
-        if (self.wal) |*w| {
-            old_wal_num = w.file_num;
-            w.close();
-            self.wal = null;
-        }
-        if (!self.opts.disable_wal) {
-            const new_wn = try self.allocFileNum();
-            self.wal = try wal_mod.WalWriter.create(self.io, self.dir, new_wn, self.opts.disable_wal_sync);
-        }
-
-        // Install into L0 and persist MANIFEST
+        var trigger_l0 = false;
+        // 1. Drain any existing immutable memtable (never nesting flush_mu with write_mu)
         {
-            self.lockStructuralExclusive();
-            defer self.unlockStructuralExclusive();
-
-            try self.readers.put(sst_num, reader);
-            try self.levels[0].append(self.allocator, .{
-                .number = sst_num,
-                .file_size = info.file_size,
-                .smallest = try key_mod.OwnedInternalKey.cloneFrom(self.allocator, info.smallest.asView()),
-                .largest = try key_mod.OwnedInternalKey.cloneFrom(self.allocator, info.largest.asView()),
-                .max_seq = info.max_seq,
-                .has_range_deletes = info.has_range_deletes,
-            });
-            try manifest_mod.writeAtomic(self.allocator, self.io, self.dir, &self.levels, sst_num, !self.opts.disable_wal_sync);
-
-            self.mem.deinit();
-            self.mem = new_mem;
+            self.flush_mu.lockUncancelable(self.io);
+            defer self.flush_mu.unlock(self.io);
+            if (try self.flushImmutableFlushLocked()) trigger_l0 = true;
         }
-
-        // Unlink superseded WAL file
-        if (old_wal_num) |wn| {
-            var name_buf: [64]u8 = undefined;
-            const name = try std.fmt.bufPrint(&name_buf, "WAL-{d}.log", .{wn});
-            self.dir.deleteFile(self.io, name) catch {};
+        // 2. Freeze active memtable under write_mu
+        {
+            self.write_mu.lockUncancelable(self.io);
+            defer self.write_mu.unlock(self.io);
+            if (self.mem.count() > 0) {
+                if (self.bg_thread != null) {
+                    self.bg_mu.lockUncancelable(self.io);
+                    while (self.bg_has_imm and !self.bg_stop) {
+                        self.bg_cond.wait(self.io, &self.bg_mu) catch break;
+                    }
+                    self.bg_mu.unlock(self.io);
+                }
+                if (self.imm == null) {
+                    try self.freezeMemtableLocked();
+                }
+            }
         }
-
-        _ = self.completed_flushes.fetchAdd(1, .monotonic);
-
-        // Trigger L0 compaction if needed
-        const l0_count = blk: {
-            self.mu.lockSharedUncancelable(self.io);
-            defer self.mu.unlockShared(self.io);
-            break :blk self.levels[0].items.len;
-        };
-        if (l0_count >= self.opts.compaction_l0_trigger) {
-            try self.compactLevelLocked(0);
+        // 3. Flush the newly frozen immutable memtable
+        {
+            self.flush_mu.lockUncancelable(self.io);
+            defer self.flush_mu.unlock(self.io);
+            if (try self.flushImmutableFlushLocked()) trigger_l0 = true;
+        }
+        if (trigger_l0) {
+            self.scheduleCompaction(0);
         }
     }
 
     /// Compacts all levels into L6, dropping obsolete MVCC versions and tombstones (used by VACUUM).
     pub fn compactRange(self: *LSMTree) !void {
-        self.write_mu.lockUncancelable(self.io);
-        defer self.write_mu.unlock(self.io);
-        try self.flushLocked();
-        try self.compactAllToBottomLocked();
+        try self.flush();
+        self.compaction_mu.lockUncancelable(self.io);
+        defer self.compaction_mu.unlock(self.io);
+        try self.compactAllToBottomCompactionLocked();
     }
 
-    fn compactLevelLocked(self: *LSMTree, src_level: usize) !void {
+    fn compactLevelCompactionLocked(self: *LSMTree, src_level: usize) !void {
         if (src_level + 1 >= options_mod.max_levels) return;
         const dst_level = src_level + 1;
-        try self.mergeLevelsLocked(src_level, dst_level);
+        try self.mergeLevelsCompactionLocked(src_level, dst_level);
 
         // Cascade if destination level exceeds target size
         if (dst_level + 1 < options_mod.max_levels) {
@@ -2196,14 +2405,32 @@ pub const LSMTree = struct {
                 for (self.levels[dst_level].items) |fm| dst_bytes += fm.file_size;
             }
             if (dst_bytes > self.opts.levelTargetBytes(dst_level)) {
-                try self.compactLevelLocked(dst_level);
+                try self.compactLevelCompactionLocked(dst_level);
             }
         }
     }
 
-    fn mergeLevelsLocked(self: *LSMTree, src_level: usize, dst_level: usize) !void {
-        var input_nums: std.ArrayList(u64) = .empty;
-        defer input_nums.deinit(self.allocator);
+    fn containsFileNum(nums: []const u64, target: u64) bool {
+        for (nums) |n| if (n == target) return true;
+        return false;
+    }
+
+    fn sortLevelBySmallest(items: []FileMeta) void {
+        if (items.len <= 1) return;
+        std.mem.sort(FileMeta, items, {}, struct {
+            fn lessThan(_: void, a: FileMeta, b: FileMeta) bool {
+                const o = std.mem.order(u8, a.smallest.user_key, b.smallest.user_key);
+                if (o != .eq) return o == .lt;
+                return a.number < b.number;
+            }
+        }.lessThan);
+    }
+
+    fn mergeLevelsCompactionLocked(self: *LSMTree, src_level: usize, dst_level: usize) !void {
+        var src_nums: std.ArrayList(u64) = .empty;
+        defer src_nums.deinit(self.allocator);
+        var dst_nums: std.ArrayList(u64) = .empty;
+        defer dst_nums.deinit(self.allocator);
         var entries: std.ArrayList(memtable_mod.MemEntry) = .empty;
         defer {
             for (entries.items) |e| {
@@ -2220,12 +2447,16 @@ pub const LSMTree = struct {
 
         var oldest_snap: u64 = 0;
         var drop_tombstones = true;
+        var can_trivial_move = false;
 
         {
             self.mu.lockSharedUncancelable(self.io);
             defer self.mu.unlockShared(self.io);
 
-            if (self.levels[src_level].items.len == 0) return;
+            const src_items = self.levels[src_level].items;
+            const dst_items = self.levels[dst_level].items;
+            if (src_items.len == 0) return;
+
             oldest_snap = self.oldestSnapshotLocked();
             for ((dst_level + 1)..options_mod.max_levels) |lv| {
                 if (self.levels[lv].items.len > 0) {
@@ -2234,57 +2465,167 @@ pub const LSMTree = struct {
                 }
             }
 
-            for (self.levels[src_level].items) |fm| try input_nums.append(self.allocator, fm.number);
-            for (self.levels[dst_level].items) |fm| try input_nums.append(self.allocator, fm.number);
+            var any_range_del = false;
+            var min_uk: []const u8 = src_items[0].smallest.user_key;
+            var max_uk: []const u8 = src_items[0].largest.user_key;
+            for (src_items) |fm| {
+                try src_nums.append(self.allocator, fm.number);
+                if (fm.has_range_deletes) any_range_del = true;
+                if (std.mem.order(u8, fm.smallest.user_key, min_uk) == .lt) min_uk = fm.smallest.user_key;
+                if (std.mem.order(u8, fm.largest.user_key, max_uk) == .gt) max_uk = fm.largest.user_key;
+            }
+            for (dst_items) |fm| {
+                if (fm.has_range_deletes) any_range_del = true;
+            }
 
-            for (input_nums.items) |fnum| {
-                const reader = self.readers.get(fnum) orelse continue;
-                for (reader.meta.range_deletes.items) |rd| {
-                    try ranges.append(self.allocator, try rd.clone(self.allocator));
-                }
-                var tit = reader.iterator(self.allocator, null);
-                defer tit.deinit();
-                try tit.seekToFirst();
-                while (tit.isValid()) : (try tit.next()) {
-                    const ik = try tit.internalKey();
-                    try entries.append(self.allocator, .{
-                        .user_key = try self.allocator.dupe(u8, ik.user_key),
-                        .value = try self.allocator.dupe(u8, tit.value()),
-                        .seq = ik.seq,
-                        .op_type = ik.op_type,
-                    });
+            // Select only overlapping dst_level files (unless range tombstones require full merge)
+            for (dst_items) |fm| {
+                const overlaps = any_range_del or
+                    (std.mem.order(u8, fm.largest.user_key, min_uk) != .lt and
+                        std.mem.order(u8, fm.smallest.user_key, max_uk) != .gt);
+                if (overlaps) {
+                    try dst_nums.append(self.allocator, fm.number);
                 }
             }
+
+            // Trivial zero-copy move when dst has zero overlap and src files are pairwise disjoint!
+            if (dst_nums.items.len == 0 and !any_range_del) {
+                var disjoint = true;
+                for (src_items, 0..) |a, i| {
+                    for (src_items[i + 1 ..]) |b| {
+                        const overlap = std.mem.order(u8, a.largest.user_key, b.smallest.user_key) != .lt and
+                            std.mem.order(u8, b.largest.user_key, a.smallest.user_key) != .lt;
+                        if (overlap) {
+                            disjoint = false;
+                            break;
+                        }
+                    }
+                    if (!disjoint) break;
+                }
+                can_trivial_move = disjoint;
+            }
+
+            if (!can_trivial_move) {
+                for (src_nums.items) |fnum| {
+                    const reader = self.readers.get(fnum) orelse continue;
+                    for (reader.meta.range_deletes.items) |rd| {
+                        try ranges.append(self.allocator, try rd.clone(self.allocator));
+                    }
+                    var tit = reader.iterator(self.allocator, null);
+                    defer tit.deinit();
+                    try tit.seekToFirst();
+                    while (tit.isValid()) : (try tit.next()) {
+                        const ik = try tit.internalKey();
+                        try entries.append(self.allocator, .{
+                            .user_key = try self.allocator.dupe(u8, ik.user_key),
+                            .value = try self.allocator.dupe(u8, tit.value()),
+                            .seq = ik.seq,
+                            .op_type = ik.op_type,
+                        });
+                    }
+                }
+                for (dst_nums.items) |fnum| {
+                    const reader = self.readers.get(fnum) orelse continue;
+                    for (reader.meta.range_deletes.items) |rd| {
+                        try ranges.append(self.allocator, try rd.clone(self.allocator));
+                    }
+                    var tit = reader.iterator(self.allocator, null);
+                    defer tit.deinit();
+                    try tit.seekToFirst();
+                    while (tit.isValid()) : (try tit.next()) {
+                        const ik = try tit.internalKey();
+                        try entries.append(self.allocator, .{
+                            .user_key = try self.allocator.dupe(u8, ik.user_key),
+                            .value = try self.allocator.dupe(u8, tit.value()),
+                            .seq = ik.seq,
+                            .op_type = ik.op_type,
+                        });
+                    }
+                }
+            }
+        }
+
+        if (can_trivial_move) {
+            self.lockStructuralExclusive();
+            defer self.unlockStructuralExclusive();
+
+            var keep_src: usize = 0;
+            for (self.levels[src_level].items) |fm| {
+                if (containsFileNum(src_nums.items, fm.number)) {
+                    try self.levels[dst_level].append(self.allocator, fm);
+                } else {
+                    self.levels[src_level].items[keep_src] = fm;
+                    keep_src += 1;
+                }
+            }
+            self.levels[src_level].items.len = keep_src;
+            sortLevelBySmallest(self.levels[dst_level].items);
+            const manifest_tmp = try self.allocFileNum();
+            try manifest_mod.writeAtomic(self.allocator, self.io, self.dir, &self.levels, manifest_tmp, !self.opts.disable_wal_sync);
+            _ = self.completed_compactions.fetchAdd(1, .monotonic);
+            return;
         }
 
         const new_files = try self.writeCompactedOutputs(entries.items, ranges.items, oldest_snap, drop_tombstones, dst_level);
         defer self.allocator.free(new_files);
 
-        // Atomically swap levels and persist MANIFEST
+        // Open new readers BEFORE taking lockStructuralExclusive (keep exclusive pause sub-ms!)
+        var new_readers = try self.allocator.alloc(*sstable_mod.SSTableReader, new_files.len);
+        defer self.allocator.free(new_readers);
+        var opened_count: usize = 0;
+        errdefer for (new_readers[0..opened_count]) |r| r.deinit();
+        for (new_files, 0..) |nf, i| {
+            new_readers[i] = try sstable_mod.SSTableReader.open(self.allocator, self.io, self.dir, nf.number);
+            opened_count += 1;
+        }
+
+        // Atomically swap ONLY the exact compacted files (leaving newly flushed L0 & non-overlapping dst files intact!)
         {
             self.lockStructuralExclusive();
             defer self.unlockStructuralExclusive();
 
-            for (self.levels[src_level].items) |*fm| fm.deinit(self.allocator);
-            self.levels[src_level].clearRetainingCapacity();
-            for (self.levels[dst_level].items) |*fm| fm.deinit(self.allocator);
-            self.levels[dst_level].clearRetainingCapacity();
+            var keep_src: usize = 0;
+            for (self.levels[src_level].items) |*fm| {
+                if (containsFileNum(src_nums.items, fm.number)) {
+                    fm.deinit(self.allocator);
+                } else {
+                    self.levels[src_level].items[keep_src] = fm.*;
+                    keep_src += 1;
+                }
+            }
+            self.levels[src_level].items.len = keep_src;
 
-            for (new_files) |nf| {
-                const reader = try sstable_mod.SSTableReader.open(self.allocator, self.io, self.dir, nf.number);
-                try self.readers.put(nf.number, reader);
+            var keep_dst: usize = 0;
+            for (self.levels[dst_level].items) |*fm| {
+                if (containsFileNum(dst_nums.items, fm.number)) {
+                    fm.deinit(self.allocator);
+                } else {
+                    self.levels[dst_level].items[keep_dst] = fm.*;
+                    keep_dst += 1;
+                }
+            }
+            self.levels[dst_level].items.len = keep_dst;
+
+            for (new_files, 0..) |nf, i| {
+                try self.readers.put(nf.number, new_readers[i]);
                 try self.levels[dst_level].append(self.allocator, nf);
             }
+            sortLevelBySmallest(self.levels[dst_level].items);
 
             const manifest_tmp = try self.allocFileNum();
             try manifest_mod.writeAtomic(self.allocator, self.io, self.dir, &self.levels, manifest_tmp, !self.opts.disable_wal_sync);
 
             // Retire old readers and unlink old SSTables
-            for (input_nums.items) |fnum| {
+            for (src_nums.items) |fnum| {
                 self.block_cache.evictFile(fnum);
-                if (self.readers.fetchRemove(fnum)) |removed| {
-                    removed.value.deinit();
-                }
+                if (self.readers.fetchRemove(fnum)) |removed| removed.value.deinit();
+                var nb: [64]u8 = undefined;
+                const name = std.fmt.bufPrint(&nb, "{d}.sst", .{fnum}) catch continue;
+                self.dir.deleteFile(self.io, name) catch {};
+            }
+            for (dst_nums.items) |fnum| {
+                self.block_cache.evictFile(fnum);
+                if (self.readers.fetchRemove(fnum)) |removed| removed.value.deinit();
                 var nb: [64]u8 = undefined;
                 const name = std.fmt.bufPrint(&nb, "{d}.sst", .{fnum}) catch continue;
                 self.dir.deleteFile(self.io, name) catch {};
@@ -2293,7 +2634,7 @@ pub const LSMTree = struct {
         _ = self.completed_compactions.fetchAdd(1, .monotonic);
     }
 
-    fn compactAllToBottomLocked(self: *LSMTree) !void {
+    fn compactAllToBottomCompactionLocked(self: *LSMTree) !void {
         const bottom = options_mod.max_levels - 1;
         var input_nums: std.ArrayList(u64) = .empty;
         defer input_nums.deinit(self.allocator);
@@ -2538,13 +2879,13 @@ pub const LSMTree = struct {
                 try batch.append(self.allocator, .{ .op_type = .value, .key = k, .value = v });
                 batch_bytes += k.len + v.len;
                 if (batch.items.len >= 1024 or batch_bytes >= 4 * 1024 * 1024) {
-                    _ = try dst.writeBatchLocked(batch.items, false, false);
+                    _ = try dst.writeBatchNoSync(batch.items);
                     batch.clearRetainingCapacity();
                     batch_bytes = 0;
                 }
             }
             if (batch.items.len > 0) {
-                _ = try dst.writeBatchLocked(batch.items, false, false);
+                _ = try dst.writeBatchNoSync(batch.items);
             }
             try dst.close();
         }
@@ -2597,7 +2938,7 @@ pub const LSMTree = struct {
             .dir = self.dir_path,
             .page_size = self.effective_page_size,
             .seq_num = self.seq_num.load(.acquire),
-            .file_num = self.file_num,
+            .file_num = self.file_num.load(.acquire),
             .wal_enabled = !self.opts.disable_wal,
             .wal_sync_disabled = self.opts.disable_wal_sync,
             .wal_file_number = if (self.wal) |w| w.file_num else 0,

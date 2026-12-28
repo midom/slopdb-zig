@@ -4,13 +4,41 @@ const fnv_offset32: u32 = 2166136261;
 const fnv_prime32: u32 = 16777619;
 const bloom_rotated_delta: u8 = 0x80;
 
-fn fnv1a32(data: []const u8) u32 {
+pub fn fnv1a32(data: []const u8) u32 {
     var h: u32 = fnv_offset32;
     for (data) |b| {
         h ^= b;
         h *%= fnv_prime32;
     }
     return h;
+}
+
+/// Builds a SlopDB-exact Bloom filter directly from precomputed FNV-1a 32-bit key hashes
+/// (avoids storing/duplicating every user key in memory during SSTable construction!).
+pub fn buildFromHashes(allocator: std.mem.Allocator, hashes: []const u32, bits_per_key: usize) ![]u8 {
+    const bpk = if (bits_per_key == 0) 10 else bits_per_key;
+    var bits: usize = hashes.len * bpk;
+    if (bits < 64) bits = 64;
+    const size_bytes = (bits + 7) / 8;
+    const num_bits: u32 = @intCast(size_bytes * 8);
+
+    const k_raw: usize = @intFromFloat(@as(f64, @floatFromInt(bpk)) * 0.69);
+    const k: u8 = @intCast(std.math.clamp(k_raw, 1, 30));
+
+    const out = try allocator.alloc(u8, size_bytes + 1);
+    @memset(out, 0);
+    out[size_bytes] = k | bloom_rotated_delta;
+
+    for (hashes) |h0| {
+        var h = h0;
+        const delta = (h >> 17) | (h << 15);
+        for (0..k) |_| {
+            const bit_pos: usize = @intCast(h % num_bits);
+            out[bit_pos / 8] |= @as(u8, 1) << @as(u3, @intCast(bit_pos % 8));
+            h +%= delta;
+        }
+    }
+    return out;
 }
 
 /// Builds a SlopDB-exact Bloom filter over `keys`:

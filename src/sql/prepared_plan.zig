@@ -102,6 +102,37 @@ pub const InsertPlan = struct {
     }
 };
 
+pub const UpdatePkPlan = struct {
+    table_name: []u8,
+    row_prefix: [11]u8,
+    temporary: bool,
+    num_table_cols: usize,
+    pk_col_idx: usize,
+    pk_type_spec: value_mod.TypeSpec,
+    pk_collation: collation_mod.Collation,
+    pk_param_idx: usize,
+    overwrites_all_non_pk: bool,
+    col_specs: []value_mod.TypeSpec,
+    col_not_null: []bool,
+    col_sources: []UpdateSource,
+
+    pub const UpdateSource = union(enum) {
+        keep,
+        param: usize,
+        constant: Value,
+    };
+
+    pub fn deinit(self: *UpdatePkPlan, allocator: std.mem.Allocator) void {
+        allocator.free(self.table_name);
+        allocator.free(self.col_specs);
+        allocator.free(self.col_not_null);
+        for (self.col_sources) |*s| {
+            if (s.* == .constant) s.constant.deinit(allocator);
+        }
+        allocator.free(self.col_sources);
+    }
+};
+
 pub const DeletePkPlan = struct {
     table_name: []u8,
     row_prefix: [11]u8,
@@ -118,6 +149,7 @@ pub const DeletePkPlan = struct {
 pub const CompiledPlan = union(enum) {
     point_select: PointSelectPlan,
     insert_plan: InsertPlan,
+    update_pk: UpdatePkPlan,
     delete_pk: DeletePkPlan,
     none,
 
@@ -125,6 +157,7 @@ pub const CompiledPlan = union(enum) {
         switch (self.*) {
             .point_select => |*ps| ps.deinit(allocator),
             .insert_plan => |*ip| ip.deinit(allocator),
+            .update_pk => |*up| up.deinit(allocator),
             .delete_pk => |*dp| dp.deinit(allocator),
             .none => {},
         }
@@ -140,6 +173,9 @@ pub fn compilePlan(
 ) !CompiledPlan {
     if (parsed.stmt == .insert) {
         return compileInsertPlan(allocator, &parsed.stmt.insert, catalog, current_schema);
+    }
+    if (parsed.stmt == .update) {
+        return compileUpdatePkPlan(allocator, &parsed.stmt.update, catalog, current_schema);
     }
     if (parsed.stmt == .delete) {
         return compileDeletePkPlan(allocator, &parsed.stmt.delete, catalog, current_schema);
@@ -329,6 +365,105 @@ fn compileInsertPlan(
     } };
 }
 
+fn compileUpdatePkPlan(
+    allocator: std.mem.Allocator,
+    upd: *const ast.UpdateStmt,
+    catalog: *const Catalog,
+    current_schema: []const u8,
+) !CompiledPlan {
+    if (upd.ctes.len > 0 or upd.from != null or upd.returning.len > 0 or upd.order_by.len > 0 or upd.limit != null or upd.offset != null) return .none;
+    if (upd.assignments.len == 0) return .none;
+    const wh = upd.where orelse return .none;
+    if (wh.* != .binary or wh.binary.op != .eq) return .none;
+
+    const canon = try Catalog.canonicalName(allocator, upd.schema, upd.table, current_schema);
+    defer allocator.free(canon);
+    const tbl = catalog.getTable(canon) orelse return .none;
+    if (tbl.pk_columns.items.len != 1 or tableHasTriggersOrIndexesOrFks(catalog, canon, tbl)) return .none;
+
+    const pk_name = tbl.pk_columns.items[0];
+    const pk_idx = tbl.findColumnIndex(pk_name) orelse return .none;
+
+    var pk_param_opt: ?usize = null;
+    if (wh.binary.left.* == .column_ref and std.ascii.eqlIgnoreCase(wh.binary.left.column_ref.column, pk_name) and wh.binary.right.* == .param) {
+        if (wh.binary.right.param.index > 0) pk_param_opt = wh.binary.right.param.index - 1;
+    } else if (wh.binary.right.* == .column_ref and std.ascii.eqlIgnoreCase(wh.binary.right.column_ref.column, pk_name) and wh.binary.left.* == .param) {
+        if (wh.binary.left.param.index > 0) pk_param_opt = wh.binary.left.param.index - 1;
+    }
+    const pk_param_idx = pk_param_opt orelse return .none;
+
+    const ncols = tbl.columns.items.len;
+    var plan_built = false;
+    const col_sources = try allocator.alloc(UpdatePkPlan.UpdateSource, ncols);
+    @memset(col_sources, .keep);
+    defer if (!plan_built) {
+        for (col_sources) |*s| if (s.* == .constant) s.constant.deinit(allocator);
+        allocator.free(col_sources);
+    };
+
+    for (upd.assignments) |asgn| {
+        const ci = tbl.findColumnIndex(asgn.column) orelse return .none;
+        if (ci == pk_idx) return .none; // PK modification needs delete+insert path in full executor
+        if (col_sources[ci] == .constant) {
+            col_sources[ci].constant.deinit(allocator);
+            col_sources[ci] = .keep;
+        }
+        switch (asgn.value.*) {
+            .param => |p| {
+                if (p.index == 0) return .none;
+                col_sources[ci] = .{ .param = p.index - 1 };
+            },
+            .int_lit => |v| col_sources[ci] = .{ .constant = .{ .integer = v } },
+            .float_lit => |v| col_sources[ci] = .{ .constant = .{ .real = v.val } },
+            .unary => |u| {
+                if (u.op == .neg and u.operand.* == .int_lit) {
+                    col_sources[ci] = .{ .constant = .{ .integer = -u.operand.int_lit } };
+                } else if (u.op == .neg and u.operand.* == .float_lit) {
+                    col_sources[ci] = .{ .constant = .{ .real = -u.operand.float_lit.val } };
+                } else return .none;
+            },
+            .string_lit => |v| col_sources[ci] = .{ .constant = .{ .text = try allocator.dupe(u8, v) } },
+            .bool_lit => |v| col_sources[ci] = .{ .constant = .{ .boolean = v } },
+            .null_lit => col_sources[ci] = .{ .constant = .null_val },
+            else => return .none,
+        }
+    }
+
+    var overwrites_all = true;
+    for (0..ncols) |ci| {
+        if (ci != pk_idx and col_sources[ci] == .keep) {
+            overwrites_all = false;
+            break;
+        }
+    }
+
+    const col_specs = try allocator.alloc(value_mod.TypeSpec, ncols);
+    defer if (!plan_built) allocator.free(col_specs);
+    const col_nn = try allocator.alloc(bool, ncols);
+    defer if (!plan_built) allocator.free(col_nn);
+    for (tbl.columns.items, 0..) |c, i| {
+        col_specs[i] = c.type_spec;
+        col_nn[i] = c.not_null or c.primary_key;
+    }
+
+    const tbl_dup = try allocator.dupe(u8, canon);
+    plan_built = true;
+    return .{ .update_pk = .{
+        .table_name = tbl_dup,
+        .row_prefix = tbl.rowPrefix(),
+        .temporary = tbl.temporary,
+        .num_table_cols = ncols,
+        .pk_col_idx = pk_idx,
+        .pk_type_spec = tbl.columns.items[pk_idx].type_spec,
+        .pk_collation = tbl.columns.items[pk_idx].effectiveCollation(tbl.default_collation, catalog.collation),
+        .pk_param_idx = pk_param_idx,
+        .overwrites_all_non_pk = overwrites_all,
+        .col_specs = col_specs,
+        .col_not_null = col_nn,
+        .col_sources = col_sources,
+    } };
+}
+
 fn compileDeletePkPlan(
     allocator: std.mem.Allocator,
     del: *const ast.DeleteStmt,
@@ -364,18 +499,48 @@ fn compileDeletePkPlan(
     } };
 }
 
-pub fn execInsertPlan(
+fn encodeSinglePkKeyStack(
+    allocator: std.mem.Allocator,
+    row_prefix: *const [11]u8,
+    pk_collation: collation_mod.Collation,
+    coerced: Value,
+    stack_buf: *[128]u8,
+    heap_buf: *std.ArrayList(u8),
+) ![]const u8 {
+    if (coerced == .integer) {
+        @memcpy(stack_buf[0..11], row_prefix);
+        stack_buf[11] = 0x01; // integer tag (matches value.appendClusteredValue)
+        const enc_u: u64 = @as(u64, @bitCast(coerced.integer)) ^ (@as(u64, 1) << 63);
+        std.mem.writeInt(u64, stack_buf[12..20], enc_u, .big);
+        return stack_buf[0..20];
+    }
+    try heap_buf.appendSlice(allocator, row_prefix);
+    try value_mod.appendClusteredValue(heap_buf, allocator, coerced, pk_collation);
+    return heap_buf.items;
+}
+
+fn buildInsertKeyAndRow(
     allocator: std.mem.Allocator,
     plan: *const InsertPlan,
-    overlay: *TxOverlay,
-    lsm: *lsm_mod.LSMTree,
-    snap: u64,
     params: []const Value,
     dialect: value_mod.Dialect,
-) !ExecResult {
-    const row = try allocator.alloc(Value, plan.num_table_cols);
-    @memset(row, .null_val);
-    defer value_mod.freeRow(allocator, row);
+    stack_key: *[128]u8,
+    heap_key: *std.ArrayList(u8),
+    row_buf: *value_mod.StackOrHeapBuf,
+) ![]const u8 {
+    var stack_refs: [32]value_mod.CoercedRef = undefined;
+    var heap_refs: []value_mod.CoercedRef = &.{};
+    const refs: []value_mod.CoercedRef = if (plan.num_table_cols <= stack_refs.len)
+        stack_refs[0..plan.num_table_cols]
+    else blk: {
+        heap_refs = try allocator.alloc(value_mod.CoercedRef, plan.num_table_cols);
+        break :blk heap_refs;
+    };
+    @memset(refs, .{ .val = .null_val, .owned = false });
+    defer {
+        for (refs) |*r| r.deinit(allocator);
+        if (heap_refs.len > 0) allocator.free(heap_refs);
+    }
 
     for (plan.sources, 0..) |src, i| {
         const raw_v = switch (src) {
@@ -384,30 +549,242 @@ pub fn execInsertPlan(
         };
         if (raw_v.isNull()) {
             if (plan.col_not_null[i]) return error.NotNullConstraintViolation;
-            row[i] = .null_val;
+            refs[i] = .{ .val = .null_val, .owned = false };
         } else {
-            row[i] = try value_mod.coerceForColumn(allocator, raw_v, plan.col_specs[i], dialect);
+            refs[i] = try value_mod.coerceForColumnBorrowed(allocator, raw_v, plan.col_specs[i], dialect);
         }
+        try value_mod.appendValueStack(row_buf, allocator, refs[i].val);
     }
 
-    var kbuf: std.ArrayList(u8) = .empty;
-    defer kbuf.deinit(allocator);
-    try kbuf.appendSlice(allocator, &plan.row_prefix);
+    if (plan.pk_col_indices.len == 1) {
+        const pi = plan.pk_col_indices[0];
+        return encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.col_colls[pi], refs[pi].val, stack_key, heap_key);
+    }
+    try heap_key.appendSlice(allocator, &plan.row_prefix);
     for (plan.pk_col_indices) |pi| {
-        try value_mod.appendClusteredValue(&kbuf, allocator, row[pi], plan.col_colls[pi]);
+        try value_mod.appendClusteredValue(heap_key, allocator, refs[pi].val, plan.col_colls[pi]);
     }
+    return heap_key.items;
+}
 
-    if (try overlay.get(allocator, lsm, snap, kbuf.items)) |existing| {
-        allocator.free(existing);
+/// Zero-overlay direct implicit-tx INSERT: encodes key + row on stack, checks existence via
+/// lock-free reader_slot, and writes directly via linearizable `lsm.writeInsertUnique`!
+pub fn execInsertPlanDirect(
+    allocator: std.mem.Allocator,
+    plan: *const InsertPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+) !ExecResult {
+    var stack_key: [128]u8 = undefined;
+    var heap_key: std.ArrayList(u8) = .empty;
+    defer heap_key.deinit(allocator);
+    var row_buf = value_mod.StackOrHeapBuf{};
+    defer row_buf.deinit(allocator);
+
+    const key_slice = try buildInsertKeyAndRow(allocator, plan, params, dialect, &stack_key, &heap_key, &row_buf);
+
+    if (try lsm.existsWithSlot(key_slice, snap, reader_slot)) {
         return error.PrimaryKeyViolation;
     }
 
-    const encoded = try value_mod.encodeRow(allocator, row);
-    defer allocator.free(encoded);
-    try overlay.put(kbuf.items, encoded, plan.temporary);
+    _ = try lsm.writeInsertUnique(key_slice, row_buf.slice(), plan.temporary, snap);
 
     var res = ExecResult.init(allocator);
     res.affected_rows = 1;
+    return res;
+}
+
+pub fn execInsertPlan(
+    allocator: std.mem.Allocator,
+    plan: *const InsertPlan,
+    overlay: *TxOverlay,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+) !ExecResult {
+    var stack_key: [128]u8 = undefined;
+    var heap_key: std.ArrayList(u8) = .empty;
+    defer heap_key.deinit(allocator);
+    var row_buf = value_mod.StackOrHeapBuf{};
+    defer row_buf.deinit(allocator);
+
+    const key_slice = try buildInsertKeyAndRow(allocator, plan, params, dialect, &stack_key, &heap_key, &row_buf);
+
+    if (try overlay.existsWithSlot(lsm, snap, key_slice, reader_slot)) {
+        return error.PrimaryKeyViolation;
+    }
+
+    try overlay.put(key_slice, row_buf.slice(), plan.temporary);
+
+    var res = ExecResult.init(allocator);
+    res.affected_rows = 1;
+    return res;
+}
+
+fn encodePatchedUpdateRow(
+    allocator: std.mem.Allocator,
+    plan: *const UpdatePkPlan,
+    pk_val: Value,
+    old_bytes_opt: ?[]const u8,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    row_buf: *value_mod.StackOrHeapBuf,
+) !void {
+    if (plan.overwrites_all_non_pk) {
+        for (0..plan.num_table_cols) |col| {
+            if (col == plan.pk_col_idx) {
+                try value_mod.appendValueStack(row_buf, allocator, pk_val);
+                continue;
+            }
+            const raw_v = switch (plan.col_sources[col]) {
+                .param => |pi| if (pi < params.len) params[pi] else return error.MissingParameter,
+                .constant => |cv| cv,
+                .keep => unreachable,
+            };
+            if (raw_v.isNull()) {
+                if (plan.col_not_null[col]) return error.NotNullConstraintViolation;
+                try row_buf.appendByte(allocator, 0);
+            } else {
+                var coerced = try value_mod.coerceForColumnBorrowed(allocator, raw_v, plan.col_specs[col], dialect);
+                defer coerced.deinit(allocator);
+                try value_mod.appendValueStack(row_buf, allocator, coerced.val);
+            }
+        }
+        return;
+    }
+
+    const old_bytes = old_bytes_opt.?;
+    var pos: usize = 0;
+    for (0..plan.num_table_cols) |col| {
+        const clen: usize = if (pos < old_bytes.len) try value_mod.skipEncodedValue(old_bytes[pos..]) else 0;
+        switch (plan.col_sources[col]) {
+            .keep => {
+                if (clen > 0) {
+                    try row_buf.appendSlice(allocator, old_bytes[pos .. pos + clen]);
+                } else {
+                    try row_buf.appendByte(allocator, 0);
+                }
+            },
+            .param, .constant => {
+                const raw_v = switch (plan.col_sources[col]) {
+                    .param => |pi| if (pi < params.len) params[pi] else return error.MissingParameter,
+                    .constant => |cv| cv,
+                    .keep => unreachable,
+                };
+                if (raw_v.isNull()) {
+                    if (plan.col_not_null[col]) return error.NotNullConstraintViolation;
+                    try row_buf.appendByte(allocator, 0);
+                } else {
+                    var coerced = try value_mod.coerceForColumnBorrowed(allocator, raw_v, plan.col_specs[col], dialect);
+                    defer coerced.deinit(allocator);
+                    try value_mod.appendValueStack(row_buf, allocator, coerced.val);
+                }
+            },
+        }
+        pos += clen;
+    }
+}
+
+/// Zero-overlay direct implicit-tx PK UPDATE: skips row decoding completely when overwriting
+/// all non-PK columns, or patches untouched columns in binary under a 64-way striped mutex!
+pub fn execUpdatePkDirect(
+    allocator: std.mem.Allocator,
+    plan: *const UpdatePkPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    update_stripes: *[64]std.Io.Mutex,
+    io: std.Io,
+) !ExecResult {
+    var res = ExecResult.init(allocator);
+    if (plan.pk_param_idx >= params.len) return error.MissingParameter;
+    const pv = params[plan.pk_param_idx];
+    if (pv.isNull()) return res;
+
+    var pk_coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch return res;
+    defer pk_coerced.deinit(allocator);
+
+    var stack_key: [128]u8 = undefined;
+    var heap_key: std.ArrayList(u8) = .empty;
+    defer heap_key.deinit(allocator);
+    const key_slice = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, pk_coerced.val, &stack_key, &heap_key);
+
+    var row_buf = value_mod.StackOrHeapBuf{};
+    defer row_buf.deinit(allocator);
+
+    if (plan.overwrites_all_non_pk) {
+        if (!try lsm.existsWithSlot(key_slice, snap, reader_slot)) return res;
+        try encodePatchedUpdateRow(allocator, plan, pk_coerced.val, null, params, dialect, &row_buf);
+        const muts = [_]lsm_mod.Mutation{.{
+            .op_type = .value,
+            .key = key_slice,
+            .value = row_buf.slice(),
+            .no_wal = plan.temporary,
+        }};
+        _ = try lsm.writeBatch(&muts);
+        res.affected_rows = 1;
+        return res;
+    }
+
+    // Partial-column update: linearize RMW per key via 64-way striped mutex (zero heap allocs!)
+    const sidx = @as(usize, @truncate(std.hash.Wyhash.hash(0, key_slice))) & 63;
+    update_stripes[sidx].lockUncancelable(io);
+    defer update_stripes[sidx].unlock(io);
+
+    const latest = lsm.currentSequence();
+    var pinned = (try lsm.getPinnedWithSlot(allocator, key_slice, latest, reader_slot)) orelse return res;
+    defer pinned.release();
+
+    try encodePatchedUpdateRow(allocator, plan, pk_coerced.val, pinned.value, params, dialect, &row_buf);
+    const muts = [_]lsm_mod.Mutation{.{
+        .op_type = .value,
+        .key = key_slice,
+        .value = row_buf.slice(),
+        .no_wal = plan.temporary,
+    }};
+    _ = try lsm.writeBatch(&muts);
+    res.affected_rows = 1;
+    return res;
+}
+
+pub fn execDeletePkDirect(
+    allocator: std.mem.Allocator,
+    plan: *const DeletePkPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+) !ExecResult {
+    var res = ExecResult.init(allocator);
+    if (plan.param_idx >= params.len) return error.MissingParameter;
+    const pv = params[plan.param_idx];
+    if (pv.isNull()) return res;
+
+    var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch return res;
+    defer coerced.deinit(allocator);
+
+    var stack_key: [128]u8 = undefined;
+    var heap_key: std.ArrayList(u8) = .empty;
+    defer heap_key.deinit(allocator);
+    const key_slice = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, coerced.val, &stack_key, &heap_key);
+
+    if (try lsm.existsWithSlot(key_slice, snap, reader_slot)) {
+        const muts = [_]lsm_mod.Mutation{.{
+            .op_type = .delete,
+            .key = key_slice,
+            .no_wal = plan.temporary,
+        }};
+        _ = try lsm.writeBatch(&muts);
+        res.affected_rows = 1;
+    }
     return res;
 }
 
@@ -419,23 +796,23 @@ pub fn execDeletePkPlan(
     snap: u64,
     params: []const Value,
     dialect: value_mod.Dialect,
+    reader_slot: ?usize,
 ) !ExecResult {
     var res = ExecResult.init(allocator);
     if (plan.param_idx >= params.len) return error.MissingParameter;
     const pv = params[plan.param_idx];
     if (pv.isNull()) return res;
 
-    var coerced = value_mod.coerceForColumn(allocator, pv, plan.pk_type_spec, dialect) catch return res;
+    var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch return res;
     defer coerced.deinit(allocator);
 
-    var kbuf: std.ArrayList(u8) = .empty;
-    defer kbuf.deinit(allocator);
-    try kbuf.appendSlice(allocator, &plan.row_prefix);
-    try value_mod.appendClusteredValue(&kbuf, allocator, coerced, plan.pk_collation);
+    var stack_key: [128]u8 = undefined;
+    var heap_key: std.ArrayList(u8) = .empty;
+    defer heap_key.deinit(allocator);
+    const key_slice = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, coerced.val, &stack_key, &heap_key);
 
-    if (try overlay.get(allocator, lsm, snap, kbuf.items)) |existing| {
-        allocator.free(existing);
-        try overlay.delete(kbuf.items, plan.temporary);
+    if (try overlay.existsWithSlot(lsm, snap, key_slice, reader_slot)) {
+        try overlay.delete(key_slice, plan.temporary);
         res.affected_rows = 1;
     }
     return res;

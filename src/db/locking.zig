@@ -108,6 +108,7 @@ pub const LockManager = struct {
     io: Io,
     stripes: [num_stripes]LockStripe,
     catalog_exclusive_count: std.atomic.Value(u32),
+    active_locks: std.atomic.Value(u32),
     deadlock_detection: bool,
     lock_timeout_ns: u64,
 
@@ -117,6 +118,7 @@ pub const LockManager = struct {
             .io = io,
             .stripes = undefined,
             .catalog_exclusive_count = std.atomic.Value(u32).init(0),
+            .active_locks = std.atomic.Value(u32).init(0),
             .deadlock_detection = deadlock_detection,
             .lock_timeout_ns = lock_timeout_ns,
         };
@@ -241,6 +243,7 @@ pub const LockManager = struct {
                 }
             }
             try entry.owners.put(owner.session_id, mode);
+            _ = self.active_locks.fetchAdd(1, .acq_rel);
             if (is_cat and mode == .exclusive) _ = self.catalog_exclusive_count.fetchAdd(1, .acq_rel);
             try owner.journal.append(owner.allocator, .{
                 .resource = try owner.allocator.dupe(u8, resource),
@@ -256,6 +259,7 @@ pub const LockManager = struct {
         errdefer owners_map.deinit();
         try owners_map.put(owner.session_id, mode);
         try stripe.locks.put(key_dup, .{ .owners = owners_map });
+        _ = self.active_locks.fetchAdd(1, .acq_rel);
         if (is_cat and mode == .exclusive) _ = self.catalog_exclusive_count.fetchAdd(1, .acq_rel);
         try owner.journal.append(owner.allocator, .{
             .resource = try owner.allocator.dupe(u8, resource),
@@ -325,7 +329,9 @@ pub const LockManager = struct {
                         _ = self.catalog_exclusive_count.fetchSub(1, .acq_rel);
                     }
                 } else {
-                    _ = le.owners.remove(owner.session_id);
+                    if (le.owners.remove(owner.session_id)) {
+                        _ = self.active_locks.fetchSub(1, .acq_rel);
+                    }
                     if (is_cat and was_excl) {
                         _ = self.catalog_exclusive_count.fetchSub(1, .acq_rel);
                     }

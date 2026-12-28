@@ -38,7 +38,7 @@ pub const BENCH_USAGE =
     \\
     \\Subcommands:
     \\  select   [--rows N] [--queries N] [--threads N] [--seconds S] [--cache-bytes N] [--reuse-results] [--dir PATH] [--mmap-cache] [--mysql host:port] [--postgres host:port] [--user U]
-    \\  write    [--rows N] [--batch N] [--threads N] [--dir PATH] [--no-wal-fsync] [--mmap-cache]
+    \\  write    [--rows N] [--batch N] [--threads N] [--workload insert-sequential|insert-random|update-random] [--dir PATH] [--no-wal-fsync] [--mmap-cache]
     \\  tpcc     [--warehouses N] [--txns N] [--dir PATH] [--no-wal-fsync]
     \\  tpch     [--scale F] [--dir PATH] [--query Q1..Q22]
     \\
@@ -594,10 +594,17 @@ pub fn execSelectBench(allocator: std.mem.Allocator, io: Io, cfg: SelectBenchCon
 // 2. bench write
 // =============================================================================
 
+pub const WriteWorkload = enum {
+    insert_sequential,
+    insert_random,
+    update_random,
+};
+
 pub const WriteBenchConfig = struct {
     rows: usize = 10000,
     batch: usize = 100,
     threads: usize = 1,
+    workload: WriteWorkload = .insert_sequential,
     dir: ?[]const u8 = null,
     no_wal_fsync: bool = false,
     mmap_cache: bool = false,
@@ -613,9 +620,18 @@ pub fn runWriteBench(allocator: std.mem.Allocator, io: Io, args: []const []const
         } else if (std.mem.eql(u8, args[i], "--batch") and i + 1 < args.len) {
             i += 1;
             cfg.batch = @max(1, try std.fmt.parseInt(usize, args[i], 10));
-        } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
+        } else if ((std.mem.eql(u8, args[i], "--threads") or std.mem.eql(u8, args[i], "--writers")) and i + 1 < args.len) {
             i += 1;
             cfg.threads = @max(1, try std.fmt.parseInt(usize, args[i], 10));
+        } else if (std.mem.eql(u8, args[i], "--workload") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "insert-sequential")) {
+                cfg.workload = .insert_sequential;
+            } else if (std.mem.eql(u8, args[i], "insert-random")) {
+                cfg.workload = .insert_random;
+            } else if (std.mem.eql(u8, args[i], "update-random")) {
+                cfg.workload = .update_random;
+            } else return error.InvalidWorkload;
         } else if (std.mem.eql(u8, args[i], "--dir") and i + 1 < args.len) {
             i += 1;
             cfg.dir = args[i];
@@ -630,11 +646,23 @@ pub fn runWriteBench(allocator: std.mem.Allocator, io: Io, args: []const []const
 
 const WriteWorkerCtx = struct {
     db: *Database,
+    tid: usize,
     start_id: usize,
     count: usize,
     batch: usize,
+    workload: WriteWorkload,
+    hot_per_worker: usize,
     err: ?anyerror = null,
 };
+
+fn mixRandomKey(tid: usize, seq: usize) i64 {
+    // Bijective 64-bit splitmix64 permutation over disjoint per-worker range -> guaranteed unique random i64 keys!
+    var x: u64 = (@as(u64, @intCast(tid)) << 40) | @as(u64, @intCast(seq));
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+    x = x ^ (x >> 31);
+    return @bitCast(x & 0x7fff_ffff_ffff_ffff);
+}
 
 fn writeWorkerFn(ctx: *WriteWorkerCtx) void {
     const sess = ctx.db.newSession(.native) catch |e| {
@@ -643,52 +671,68 @@ fn writeWorkerFn(ctx: *WriteWorkerCtx) void {
     };
     defer sess.close();
 
-    var parsed = parser_mod.parse(ctx.db.allocator, "INSERT INTO wb (id, k, v) VALUES (?, ?, ?)", .{}) catch |e| {
+    const sql_text: []const u8 = if (ctx.workload == .update_random)
+        "UPDATE wb SET k = ?, v = ? WHERE id = ?"
+    else
+        "INSERT INTO wb (id, k, v) VALUES (?, ?, ?)";
+    const stmt = sess.prepare(sql_text) catch |e| {
         ctx.err = e;
         return;
     };
-    defer parsed.deinit();
+    defer stmt.close();
+
+    var prng = std.Random.DefaultPrng.init(@as(u64, ctx.tid) *% 0x9e3779b97f4a7c15 +% 99);
+    const rnd = prng.random();
+    const payload = @constCast("writebench_value_payload_0123456789abcdef_0123456789abcdef012345");
 
     var done: usize = 0;
     while (done < ctx.count) {
         const chunk = @min(ctx.batch, ctx.count - done);
-        if (chunk == 1) {
-            const id = ctx.start_id + done;
-            const params = [_]Value{
-                .{ .integer = @intCast(id) },
-                .{ .integer = @intCast(id % 1000) },
-                .{ .text = @constCast("writebench_value_payload_0123456789abcdef") },
-            };
-            var r = sess.execParsed(&parsed, &params) catch |e| {
+        if (chunk > 1) {
+            sess.begin(.{}) catch |e| {
                 ctx.err = e;
                 return;
             };
-            r.deinit();
-            done += 1;
-            continue;
         }
-        sess.begin(.{}) catch |e| {
-            ctx.err = e;
-            return;
-        };
         for (0..chunk) |j| {
-            const id = ctx.start_id + done + j;
-            const params = [_]Value{
-                .{ .integer = @intCast(id) },
-                .{ .integer = @intCast(id % 1000) },
-                .{ .text = @constCast("writebench_value_payload_0123456789abcdef") },
-            };
-            var r = sess.execParsed(&parsed, &params) catch |e| {
-                sess.rollback();
+            const step = done + j;
+            if (ctx.workload == .update_random) {
+                const target_id: i64 = @intCast(ctx.start_id + rnd.intRangeLessThan(usize, 0, @max(1, ctx.hot_per_worker)));
+                const params = [_]Value{
+                    .{ .integer = @intCast(step) },
+                    .{ .text = payload },
+                    .{ .integer = target_id },
+                };
+                var r = stmt.exec(&params) catch |e| {
+                    if (chunk > 1) sess.rollback();
+                    ctx.err = e;
+                    return;
+                };
+                r.deinit();
+            } else {
+                const id: i64 = if (ctx.workload == .insert_random)
+                    mixRandomKey(ctx.tid, step)
+                else
+                    @intCast(ctx.start_id + step);
+                const params = [_]Value{
+                    .{ .integer = id },
+                    .{ .integer = @intCast(step % 1000) },
+                    .{ .text = payload },
+                };
+                var r = stmt.exec(&params) catch |e| {
+                    if (chunk > 1) sess.rollback();
+                    ctx.err = e;
+                    return;
+                };
+                r.deinit();
+            }
+        }
+        if (chunk > 1) {
+            sess.commit(.default) catch |e| {
                 ctx.err = e;
                 return;
             };
-            r.deinit();
         }
-        sess.commit(.default) catch |e| {
-            ctx.err = e;
-            return;
-        };
         done += chunk;
     }
 }
@@ -713,6 +757,28 @@ pub fn execWriteBench(allocator: std.mem.Allocator, io: Io, cfg: WriteBenchConfi
     }
 
     const nthreads = @max(1, cfg.threads);
+    const hot_per_worker: usize = 2000;
+    if (cfg.workload == .update_random) {
+        const loader = try db.newSession(.native);
+        defer loader.close();
+        const ins = try loader.prepare("INSERT INTO wb (id, k, v) VALUES (?, ?, ?)");
+        defer ins.close();
+        const payload = @constCast("writebench_value_payload_0123456789abcdef_0123456789abcdef012345");
+        const total_seed = nthreads * hot_per_worker;
+        var seeded: usize = 0;
+        while (seeded < total_seed) {
+            const ch = @min(@as(usize, 2000), total_seed - seeded);
+            try loader.begin(.{});
+            for (0..ch) |j| {
+                const id: i64 = @intCast(seeded + j + 1);
+                var r = try ins.exec(&.{ .{ .integer = id }, .{ .integer = 0 }, .{ .text = payload } });
+                r.deinit();
+            }
+            try loader.commit(.default);
+            seeded += ch;
+        }
+    }
+
     const per_thread = cfg.rows / nthreads;
     const rem = cfg.rows % nthreads;
 
@@ -725,7 +791,16 @@ pub fn execWriteBench(allocator: std.mem.Allocator, io: Io, cfg: WriteBenchConfi
     var next_id: usize = 1;
     for (0..nthreads) |t| {
         const cnt = per_thread + (if (t < rem) @as(usize, 1) else 0);
-        ctxs[t] = .{ .db = db, .start_id = next_id, .count = cnt, .batch = cfg.batch };
+        const w_start = if (cfg.workload == .update_random) (t * hot_per_worker + 1) else next_id;
+        ctxs[t] = .{
+            .db = db,
+            .tid = t,
+            .start_id = w_start,
+            .count = cnt,
+            .batch = cfg.batch,
+            .workload = cfg.workload,
+            .hot_per_worker = hot_per_worker,
+        };
         next_id += cnt;
         handles[t] = try std.Thread.spawn(.{}, writeWorkerFn, .{&ctxs[t]});
     }
@@ -737,7 +812,8 @@ pub fn execWriteBench(allocator: std.mem.Allocator, io: Io, cfg: WriteBenchConfi
     const rps = @as(f64, @floatFromInt(cfg.rows)) / elapsed_s;
     const st = db.lsm.stats();
     if (verbose) {
-        printOut(allocator, "writebench: {d} rows ({d} threads, batch={d}, wal_sync={s}) in {d:.2} ms -> {d:.0} rows/sec (wal_syncs={d})\n", .{
+        printOut(allocator, "writebench ({s}): {d} rows ({d}t, batch={d}, wal_sync={s}) in {d:.2} ms -> {d:.0} rows/sec (wal_syncs={d})\n", .{
+            @tagName(cfg.workload),
             cfg.rows,
             nthreads,
             cfg.batch,

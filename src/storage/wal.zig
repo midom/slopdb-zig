@@ -62,18 +62,33 @@ pub fn decodeSingleRecord(data: []const u8) !WalEntry {
     };
 }
 
+inline fn varintLen(v: u64) usize {
+    var x = v;
+    var n: usize = 1;
+    while (x >= 0x80) : (x >>= 7) n += 1;
+    return n;
+}
+
+pub fn encodeBatchRecordInto(out: *std.ArrayList(u8), allocator: std.mem.Allocator, entries: []const WalEntry) !void {
+    out.clearRetainingCapacity();
+    var total_bytes: usize = 1; // batch_record_tag
+    for (entries) |entry| {
+        const elen: usize = 1 + varintLen(entry.key.len) + entry.key.len + varintLen(entry.value.len) + entry.value.len + 8;
+        total_bytes += varintLen(elen) + elen;
+    }
+    try out.ensureTotalCapacity(allocator, total_bytes);
+    out.appendAssumeCapacity(batch_record_tag);
+    for (entries) |entry| {
+        const elen: usize = 1 + varintLen(entry.key.len) + entry.key.len + varintLen(entry.value.len) + entry.value.len + 8;
+        try varint.append(out, allocator, elen);
+        try appendSingleRecord(out, allocator, entry);
+    }
+}
+
 pub fn encodeBatchRecord(allocator: std.mem.Allocator, entries: []const WalEntry) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.append(allocator, batch_record_tag);
-    var single: std.ArrayList(u8) = .empty;
-    defer single.deinit(allocator);
-    for (entries) |entry| {
-        single.clearRetainingCapacity();
-        try appendSingleRecord(&single, allocator, entry);
-        try varint.append(&out, allocator, single.items.len);
-        try out.appendSlice(allocator, single.items);
-    }
+    try encodeBatchRecordInto(&out, allocator, entries);
     return try out.toOwnedSlice(allocator);
 }
 
@@ -108,6 +123,8 @@ pub const WalWriter = struct {
     block_offset: usize,
     directory_synced: bool,
     disable_sync: bool,
+    wbuf: [65536]u8 = undefined,
+    wlen: usize = 0,
 
     pub fn create(io: Io, dir: Io.Dir, file_num: u64, disable_sync: bool) !WalWriter {
         var name_buf: [64]u8 = undefined;
@@ -124,6 +141,29 @@ pub const WalWriter = struct {
         };
     }
 
+    fn writeBuffered(self: *WalWriter, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        if (self.wlen + bytes.len <= self.wbuf.len) {
+            @memcpy(self.wbuf[self.wlen .. self.wlen + bytes.len], bytes);
+            self.wlen += bytes.len;
+            return;
+        }
+        try self.flush();
+        if (bytes.len < self.wbuf.len) {
+            @memcpy(self.wbuf[0..bytes.len], bytes);
+            self.wlen = bytes.len;
+        } else {
+            try self.file.writeStreamingAll(self.io, bytes);
+        }
+    }
+
+    pub fn flush(self: *WalWriter) !void {
+        if (self.wlen == 0) return;
+        const n = self.wlen;
+        self.wlen = 0;
+        try self.file.writeStreamingAll(self.io, self.wbuf[0..n]);
+    }
+
     pub fn addRecord(self: *WalWriter, payload: []const u8) !void {
         var remaining = payload;
         var begin = true;
@@ -132,7 +172,7 @@ pub const WalWriter = struct {
             if (leftover < k_header_size) {
                 if (leftover > 0) {
                     const zeros: [k_header_size]u8 = @splat(0);
-                    try self.file.writeStreamingAll(self.io, zeros[0..leftover]);
+                    try self.writeBuffered(zeros[0..leftover]);
                 }
                 self.block_offset = 0;
             }
@@ -153,6 +193,11 @@ pub const WalWriter = struct {
             begin = false;
             if (end) break;
         }
+        // In durable mode, flush into OS page cache immediately (1 syscall for header+payload);
+        // in --no-wal-fsync mode, coalesce up to 64 KiB before hitting the kernel!
+        if (!self.disable_sync) {
+            try self.flush();
+        }
     }
 
     fn emitFragment(self: *WalWriter, frag_type: FragType, data: []const u8) !void {
@@ -162,14 +207,15 @@ pub const WalWriter = struct {
         std.mem.writeInt(u16, hdr[4..6], @intCast(data.len), .little);
         hdr[6] = @intFromEnum(frag_type);
 
-        try self.file.writeStreamingAll(self.io, &hdr);
+        try self.writeBuffered(&hdr);
         if (data.len > 0) {
-            try self.file.writeStreamingAll(self.io, data);
+            try self.writeBuffered(data);
         }
         self.block_offset += k_header_size + data.len;
     }
 
     pub fn sync(self: *WalWriter) !void {
+        try self.flush();
         if (self.disable_sync) return;
         try self.file.sync(self.io);
         if (!self.directory_synced) {
@@ -179,6 +225,7 @@ pub const WalWriter = struct {
     }
 
     pub fn close(self: *WalWriter) void {
+        self.flush() catch {};
         self.file.close(self.io);
     }
 };

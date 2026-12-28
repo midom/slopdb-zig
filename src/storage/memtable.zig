@@ -29,15 +29,26 @@ pub const MemLookupResult = struct {
     range_del_seq: u64 = 0,
 };
 
+pub const MemExistsResult = struct {
+    found: bool = false,
+    deleted: bool = false,
+    seq: u64 = 0,
+    range_del_seq: u64 = 0,
+};
+
 /// In-memory write buffer supporting both SkipList (default) and Hash modes + range tombstones.
+/// Uses an internal ArenaAllocator for zero-contention bump allocation and instant deinit,
+/// plus an O(1) tail pointer cache for sequential inserts and fast negative lookups.
 pub const MemTable = struct {
     allocator: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
     io: Io,
     mu: Io.RwLock,
     is_hash: bool,
 
-    // SkipList storage
+    // SkipList storage + O(1) sequential tail invariant (`tail_prev[lvl].next[lvl] == null`)
     head: *SkipNode,
+    tail_prev: [max_height]*SkipNode,
     cur_height: usize,
     rng_state: u64,
 
@@ -53,58 +64,47 @@ pub const MemTable = struct {
     max_seq: std.atomic.Value(u64),
 
     pub fn create(allocator: std.mem.Allocator, io: Io, hash_mode: bool) !*MemTable {
-        const head = try allocator.create(SkipNode);
+        const m = try allocator.create(MemTable);
+        errdefer allocator.destroy(m);
+        m.allocator = allocator;
+        m.arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer m.arena.deinit();
+        const aa = m.arena.allocator();
+        const head = try aa.create(SkipNode);
         head.* = .{
             .entry = .{ .user_key = &.{}, .value = &.{}, .seq = 0, .op_type = .value },
             .height = max_height,
             .next = @splat(null),
         };
-        const m = try allocator.create(MemTable);
-        m.* = .{
-            .allocator = allocator,
-            .io = io,
-            .mu = Io.RwLock.init,
-            .is_hash = hash_mode,
-            .head = head,
-            .cur_height = 1,
-            .rng_state = 0x9e3779b97f4a7c15,
-            .hash_map = std.StringHashMap(std.ArrayList(MemEntry)).init(allocator),
-            .hash_entries = .empty,
-            .ranges = .empty,
-            .approx_size = std.atomic.Value(usize).init(0),
-            .entry_count = std.atomic.Value(usize).init(0),
-            .max_seq = std.atomic.Value(u64).init(0),
-        };
+        m.io = io;
+        m.mu = Io.RwLock.init;
+        m.is_hash = hash_mode;
+        m.head = head;
+        m.tail_prev = @splat(head);
+        m.cur_height = 1;
+        m.rng_state = 0x9e3779b97f4a7c15;
+        m.hash_map = std.StringHashMap(std.ArrayList(MemEntry)).init(allocator);
+        m.hash_entries = .empty;
+        m.ranges = .empty;
+        m.approx_size = std.atomic.Value(usize).init(0);
+        m.entry_count = std.atomic.Value(usize).init(0);
+        m.max_seq = std.atomic.Value(u64).init(0);
         return m;
     }
 
     pub fn deinit(self: *MemTable) void {
-        // Free skiplist nodes
-        var node = self.head.next[0];
-        while (node) |n| {
-            const nxt = n.next[0];
-            self.allocator.free(n.entry.user_key);
-            self.allocator.free(n.entry.value);
-            self.allocator.destroy(n);
-            node = nxt;
-        }
-        self.allocator.destroy(self.head);
-
-        // Free hash mode entries
         var hit = self.hash_map.iterator();
         while (hit.next()) |kv| {
             kv.value_ptr.deinit(self.allocator);
         }
         self.hash_map.deinit();
-        for (self.hash_entries.items) |e| {
-            self.allocator.free(e.user_key);
-            self.allocator.free(e.value);
-        }
         self.hash_entries.deinit(self.allocator);
 
         for (self.ranges.items) |*r| r.deinit(self.allocator);
         self.ranges.deinit(self.allocator);
 
+        // Frees ALL SkipNodes, keys, and values in one instant O(chunks) release!
+        self.arena.deinit();
         self.allocator.destroy(self);
     }
 
@@ -132,14 +132,48 @@ pub const MemTable = struct {
         return h;
     }
 
+    pub const BatchItem = struct {
+        ik: key_mod.InternalKey,
+        value: []const u8,
+    };
+
     pub fn put(self: *MemTable, ik: key_mod.InternalKey, value: []const u8) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        try self.putLocked(ik, value);
+        _ = self.approx_size.fetchAdd(ik.user_key.len + value.len + 32, .release);
+        _ = self.entry_count.fetchAdd(1, .release);
+        var cur_max = self.max_seq.load(.monotonic);
+        while (ik.seq > cur_max) {
+            cur_max = self.max_seq.cmpxchgWeak(cur_max, ik.seq, .release, .monotonic) orelse break;
+        }
+    }
 
-        const k_dup = try self.allocator.dupe(u8, ik.user_key);
-        errdefer self.allocator.free(k_dup);
-        const v_dup = try self.allocator.dupe(u8, value);
-        errdefer self.allocator.free(v_dup);
+    /// Acquires `mem.mu` ONCE for an entire batch of entries (group-commit / multi-row tx).
+    pub fn putBatch(self: *MemTable, items: []const BatchItem) !void {
+        if (items.len == 0) return;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        var added_bytes: usize = 0;
+        var highest_seq: u64 = 0;
+        for (items) |it| {
+            try self.putLocked(it.ik, it.value);
+            added_bytes += it.ik.user_key.len + it.value.len + 32;
+            if (it.ik.seq > highest_seq) highest_seq = it.ik.seq;
+        }
+        _ = self.approx_size.fetchAdd(added_bytes, .release);
+        _ = self.entry_count.fetchAdd(items.len, .release);
+        var cur_max = self.max_seq.load(.monotonic);
+        while (highest_seq > cur_max) {
+            cur_max = self.max_seq.cmpxchgWeak(cur_max, highest_seq, .release, .monotonic) orelse break;
+        }
+    }
+
+    fn putLocked(self: *MemTable, ik: key_mod.InternalKey, value: []const u8) !void {
+        const aa = self.arena.allocator();
+        const k_dup = try aa.dupe(u8, ik.user_key);
+        const v_dup = try aa.dupe(u8, value);
 
         const entry = MemEntry{
             .user_key = k_dup,
@@ -163,40 +197,116 @@ pub const MemTable = struct {
                 gop.value_ptr.* = .empty;
             }
             try gop.value_ptr.append(self.allocator, entry);
-        } else {
-            var prev: [max_height]*SkipNode = undefined;
-            var x = self.head;
-            var lvl: usize = self.cur_height;
-            while (lvl > 0) {
-                lvl -= 1;
-                while (x.next[lvl]) |nxt| {
-                    if (key_mod.InternalKey.compare(nxt.entry.internalKey(), ik) == .lt) {
-                        x = nxt;
-                    } else {
-                        break;
-                    }
-                }
-                prev[lvl] = x;
-            }
+            return;
+        }
+
+        // O(1) sequential tail fast-path!
+        const tail0 = self.tail_prev[0];
+        if (tail0 == self.head or key_mod.InternalKey.compare(tail0.entry.internalKey(), ik) == .lt) {
             const h = self.randomHeight();
-            if (h > self.cur_height) {
-                for (self.cur_height..h) |i| prev[i] = self.head;
-                self.cur_height = h;
-            }
-            const node = try self.allocator.create(SkipNode);
+            if (h > self.cur_height) self.cur_height = h;
+            const node = try aa.create(SkipNode);
             node.* = .{ .entry = entry, .height = h, .next = @splat(null) };
             for (0..h) |i| {
-                node.next[i] = prev[i].next[i];
-                prev[i].next[i] = node;
+                self.tail_prev[i].next[i] = node;
+                self.tail_prev[i] = node;
+            }
+            return;
+        }
+
+        // General O(log N) random-key SkipList insert
+        var prev: [max_height]*SkipNode = undefined;
+        var x = self.head;
+        var lvl: usize = self.cur_height;
+        while (lvl > 0) {
+            lvl -= 1;
+            while (x.next[lvl]) |nxt| {
+                if (key_mod.InternalKey.compare(nxt.entry.internalKey(), ik) == .lt) {
+                    x = nxt;
+                } else {
+                    break;
+                }
+            }
+            prev[lvl] = x;
+        }
+        const h = self.randomHeight();
+        if (h > self.cur_height) {
+            for (self.cur_height..h) |i| prev[i] = self.head;
+            self.cur_height = h;
+        }
+        const node = try aa.create(SkipNode);
+        node.* = .{ .entry = entry, .height = h, .next = @splat(null) };
+        for (0..h) |i| {
+            node.next[i] = prev[i].next[i];
+            prev[i].next[i] = node;
+            if (node.next[i] == null) {
+                self.tail_prev[i] = node;
+            }
+        }
+    }
+
+    /// Zero-allocation existence check (O(1) fast-reject when `user_key > max_key`).
+    pub fn exists(self: *MemTable, user_key: []const u8, snapshot: u64) MemExistsResult {
+        if (self.entry_count.load(.acquire) == 0) return .{};
+        self.mu.lockSharedUncancelable(self.io);
+        defer self.mu.unlockShared(self.io);
+
+        var res = MemExistsResult{};
+        for (self.ranges.items) |rd| {
+            if (rd.seq > res.range_del_seq and rd.coversKeyAtSnapshot(user_key, snapshot)) {
+                res.range_del_seq = rd.seq;
             }
         }
 
-        _ = self.approx_size.fetchAdd(ik.user_key.len + value.len + 32, .release);
-        _ = self.entry_count.fetchAdd(1, .release);
-        var cur_max = self.max_seq.load(.monotonic);
-        while (ik.seq > cur_max) {
-            cur_max = self.max_seq.cmpxchgWeak(cur_max, ik.seq, .release, .monotonic) orelse break;
+        if (self.is_hash) {
+            if (self.hash_map.get(user_key)) |list| {
+                var i = list.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const e = list.items[i];
+                    if (e.op_type == .range_delete) continue;
+                    if (e.seq <= snapshot) {
+                        res.found = true;
+                        res.seq = e.seq;
+                        res.deleted = (e.op_type == .delete);
+                        return res;
+                    }
+                }
+            }
+            return res;
         }
+
+        // O(1) tail fast-reject for sequential inserts!
+        const tail0 = self.tail_prev[0];
+        if (tail0 != self.head and std.mem.order(u8, user_key, tail0.entry.user_key) == .gt) {
+            return res;
+        }
+
+        const target = key_mod.InternalKey{ .user_key = user_key, .seq = snapshot, .op_type = .value };
+        var x = self.head;
+        var lvl: usize = self.cur_height;
+        while (lvl > 0) {
+            lvl -= 1;
+            while (x.next[lvl]) |nxt| {
+                if (key_mod.InternalKey.compare(nxt.entry.internalKey(), target) == .lt) {
+                    x = nxt;
+                } else break;
+            }
+        }
+        var cur = x.next[0];
+        while (cur) |n| : (cur = n.next[0]) {
+            const ord = std.mem.order(u8, n.entry.user_key, user_key);
+            if (ord == .gt) break;
+            if (ord == .lt) continue;
+            if (n.entry.op_type == .range_delete) continue;
+            if (n.entry.seq <= snapshot) {
+                res.found = true;
+                res.seq = n.entry.seq;
+                res.deleted = (n.entry.op_type == .delete);
+                return res;
+            }
+        }
+        return res;
     }
 
     pub fn get(self: *MemTable, allocator: std.mem.Allocator, user_key: []const u8, snapshot: u64) !MemLookupResult {
@@ -208,6 +318,13 @@ pub const MemTable = struct {
         for (self.ranges.items) |rd| {
             if (rd.seq > res.range_del_seq and rd.coversKeyAtSnapshot(user_key, snapshot)) {
                 res.range_del_seq = rd.seq;
+            }
+        }
+
+        if (!self.is_hash) {
+            const tail0 = self.tail_prev[0];
+            if (tail0 != self.head and std.mem.order(u8, user_key, tail0.entry.user_key) == .gt) {
+                return res;
             }
         }
 
@@ -394,6 +511,33 @@ pub const MemTable = struct {
             });
         }
         return true;
+    }
+
+    /// Zero-copy borrowed snapshot of all entries in sorted InternalKey order.
+    /// Caller must ONLY free the returned slice (NOT the entry keys/values), and
+    /// `self` must remain immutable and alive while the slice is used (e.g. flushing `imm`).
+    pub fn snapshotBorrowedSorted(self: *MemTable, allocator: std.mem.Allocator) ![]MemEntry {
+        self.mu.lockSharedUncancelable(self.io);
+        defer self.mu.unlockShared(self.io);
+
+        var out: std.ArrayList(MemEntry) = .empty;
+        errdefer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, self.entry_count.load(.acquire));
+
+        if (self.is_hash) {
+            try out.appendSlice(allocator, self.hash_entries.items);
+            std.mem.sort(MemEntry, out.items, {}, struct {
+                fn lessThan(_: void, a: MemEntry, b: MemEntry) bool {
+                    return key_mod.InternalKey.compare(a.internalKey(), b.internalKey()) == .lt;
+                }
+            }.lessThan);
+        } else {
+            var cur = self.head.next[0];
+            while (cur) |n| : (cur = n.next[0]) {
+                try out.append(allocator, n.entry);
+            }
+        }
+        return try out.toOwnedSlice(allocator);
     }
 
     /// Snapshots all entries in sorted InternalKey order for flushing or iteration.

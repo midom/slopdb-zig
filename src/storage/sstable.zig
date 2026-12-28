@@ -84,14 +84,20 @@ pub const SSTableWriter = struct {
     bloom_bits_per_key: usize,
 
     offset: u64,
+    wbuf: [65536]u8 = undefined,
+    wlen: usize = 0,
     cur_block: block.BlockBuilder,
     index_block: block.BlockBuilder,
     last_block_user_key: std.ArrayList(u8),
-    bloom_keys: std.ArrayList([]u8),
+    enc_key_buf: std.ArrayList(u8),
+    bloom_hashes: std.ArrayList(u32),
     range_deletes: std.ArrayList(key_mod.RangeTombstone),
 
     first_key: ?key_mod.OwnedInternalKey,
-    last_key: ?key_mod.OwnedInternalKey,
+    last_key_user: std.ArrayList(u8),
+    last_key_seq: u64,
+    last_key_op: key_mod.OpType,
+    has_last_key: bool,
     max_seq: u64,
     entry_count: usize,
     closed: bool,
@@ -120,10 +126,14 @@ pub const SSTableWriter = struct {
             .cur_block = block.BlockBuilder.init(allocator),
             .index_block = block.BlockBuilder.init(allocator),
             .last_block_user_key = .empty,
-            .bloom_keys = .empty,
+            .enc_key_buf = .empty,
+            .bloom_hashes = .empty,
             .range_deletes = .empty,
             .first_key = null,
-            .last_key = null,
+            .last_key_user = .empty,
+            .last_key_seq = 0,
+            .last_key_op = .value,
+            .has_last_key = false,
             .max_seq = 0,
             .entry_count = 0,
             .closed = false,
@@ -138,12 +148,35 @@ pub const SSTableWriter = struct {
         self.cur_block.deinit();
         self.index_block.deinit();
         self.last_block_user_key.deinit(self.allocator);
-        for (self.bloom_keys.items) |k| self.allocator.free(k);
-        self.bloom_keys.deinit(self.allocator);
+        self.enc_key_buf.deinit(self.allocator);
+        self.bloom_hashes.deinit(self.allocator);
         for (self.range_deletes.items) |*rd| rd.deinit(self.allocator);
         self.range_deletes.deinit(self.allocator);
         if (self.first_key) |*fk| fk.deinit(self.allocator);
-        if (self.last_key) |*lk| lk.deinit(self.allocator);
+        self.last_key_user.deinit(self.allocator);
+    }
+
+    fn writeBuffered(self: *SSTableWriter, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        if (self.wlen + bytes.len <= self.wbuf.len) {
+            @memcpy(self.wbuf[self.wlen .. self.wlen + bytes.len], bytes);
+            self.wlen += bytes.len;
+            return;
+        }
+        try self.flushWriteBuf();
+        if (bytes.len < self.wbuf.len) {
+            @memcpy(self.wbuf[0..bytes.len], bytes);
+            self.wlen = bytes.len;
+        } else {
+            try self.file.writeStreamingAll(self.io, bytes);
+        }
+    }
+
+    fn flushWriteBuf(self: *SSTableWriter) !void {
+        if (self.wlen == 0) return;
+        const n = self.wlen;
+        self.wlen = 0;
+        try self.file.writeStreamingAll(self.io, self.wbuf[0..n]);
     }
 
     /// Adds entries in strictly ascending InternalKey order.
@@ -153,8 +186,6 @@ pub const SSTableWriter = struct {
         if (self.first_key == null) {
             self.first_key = try key_mod.OwnedInternalKey.cloneFrom(self.allocator, ik);
         }
-        if (self.last_key) |*lk| lk.deinit(self.allocator);
-        self.last_key = try key_mod.OwnedInternalKey.cloneFrom(self.allocator, ik);
 
         if (ik.op_type == .range_delete) {
             try self.range_deletes.append(self.allocator, .{
@@ -163,16 +194,26 @@ pub const SSTableWriter = struct {
                 .seq = ik.seq,
             });
         } else {
-            // Track unique user keys for bloom filter (keys are added in sorted user_key order)
-            if (self.bloom_keys.items.len == 0 or !std.mem.eql(u8, self.bloom_keys.items[self.bloom_keys.items.len - 1], ik.user_key)) {
-                try self.bloom_keys.append(self.allocator, try self.allocator.dupe(u8, ik.user_key));
+            // Track unique user key hashes for bloom filter (entries arrive in sorted user_key order)
+            if (!self.has_last_key or self.last_key_op == .range_delete or !std.mem.eql(u8, self.last_key_user.items, ik.user_key)) {
+                try self.bloom_hashes.append(self.allocator, bloom.fnv1a32(ik.user_key));
             }
         }
 
-        const enc_key = try ik.encodeAlloc(self.allocator);
-        defer self.allocator.free(enc_key);
+        self.last_key_user.clearRetainingCapacity();
+        try self.last_key_user.appendSlice(self.allocator, ik.user_key);
+        self.last_key_seq = ik.seq;
+        self.last_key_op = ik.op_type;
+        self.has_last_key = true;
 
-        try self.cur_block.add(enc_key, value);
+        self.enc_key_buf.clearRetainingCapacity();
+        try self.enc_key_buf.ensureTotalCapacity(self.allocator, ik.user_key.len + 8);
+        self.enc_key_buf.appendSliceAssumeCapacity(ik.user_key);
+        var tag_b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &tag_b, (ik.seq << 8) | @intFromEnum(ik.op_type), .little);
+        self.enc_key_buf.appendSliceAssumeCapacity(&tag_b);
+
+        try self.cur_block.add(self.enc_key_buf.items, value);
         self.last_block_user_key.clearRetainingCapacity();
         try self.last_block_user_key.appendSlice(self.allocator, ik.user_key);
         self.entry_count += 1;
@@ -208,8 +249,8 @@ pub const SSTableWriter = struct {
         std.mem.writeInt(u32, trailer[0..4], sum, .little);
         trailer[4] = @intFromEnum(chosen_codec);
 
-        try self.file.writeStreamingAll(self.io, payload);
-        try self.file.writeStreamingAll(self.io, &trailer);
+        try self.writeBuffered(payload);
+        try self.writeBuffered(&trailer);
         const total_size: u64 = payload.len + 5;
         self.offset += total_size;
 
@@ -227,21 +268,17 @@ pub const SSTableWriter = struct {
 
         // 1. Bloom filter block
         const filter_offset = self.offset;
-        const key_slices = try self.allocator.alloc([]const u8, self.bloom_keys.items.len);
-        defer self.allocator.free(key_slices);
-        for (self.bloom_keys.items, 0..) |k, i| key_slices[i] = k;
-
-        const filter_bytes = try bloom.build(self.allocator, key_slices, self.bloom_bits_per_key);
+        const filter_bytes = try bloom.buildFromHashes(self.allocator, self.bloom_hashes.items, self.bloom_bits_per_key);
         defer self.allocator.free(filter_bytes);
         const filter_crc = crc32.checksum(filter_bytes);
-        try self.file.writeStreamingAll(self.io, filter_bytes);
+        try self.writeBuffered(filter_bytes);
         self.offset += filter_bytes.len;
         const filter_handle = BlockHandle{ .offset = filter_offset, .size = filter_bytes.len };
 
         // 2. Index block (uncompressed + 4B CRC32)
         const index_offset = self.offset;
         const index_bytes = try self.index_block.finishWithCrc();
-        try self.file.writeStreamingAll(self.io, index_bytes);
+        try self.writeBuffered(index_bytes);
         self.offset += index_bytes.len;
         const index_handle = BlockHandle{ .offset = index_offset, .size = index_bytes.len };
 
@@ -259,7 +296,12 @@ pub const SSTableWriter = struct {
         try varint.append(&meta_buf, self.allocator, fk_enc.len);
         try meta_buf.appendSlice(self.allocator, fk_enc);
 
-        const lk_enc = try self.last_key.?.asView().encodeAlloc(self.allocator);
+        const last_ik_view = key_mod.InternalKey{
+            .user_key = self.last_key_user.items,
+            .seq = self.last_key_seq,
+            .op_type = self.last_key_op,
+        };
+        const lk_enc = try last_ik_view.encodeAlloc(self.allocator);
         defer self.allocator.free(lk_enc);
         try varint.append(&meta_buf, self.allocator, lk_enc.len);
         try meta_buf.appendSlice(self.allocator, lk_enc);
@@ -280,7 +322,7 @@ pub const SSTableWriter = struct {
         var mc_b: [4]u8 = undefined;
         std.mem.writeInt(u32, &mc_b, meta_crc, .little);
         try meta_buf.appendSlice(self.allocator, &mc_b);
-        try self.file.writeStreamingAll(self.io, meta_buf.items);
+        try self.writeBuffered(meta_buf.items);
         self.offset += meta_buf.items.len;
 
         // 4. Footer (fixed 48 bytes)
@@ -288,8 +330,9 @@ pub const SSTableWriter = struct {
         _ = index_handle.encodeBuf(footer[0..20]);
         _ = filter_handle.encodeBuf(footer[20..40]);
         std.mem.writeInt(u64, footer[40..48], table_magic, .little);
-        try self.file.writeStreamingAll(self.io, &footer);
+        try self.writeBuffered(&footer);
         self.offset += footer_size;
+        try self.flushWriteBuf();
 
         if (sync_fs) try self.file.sync(self.io);
         self.file.close(self.io);
@@ -297,7 +340,7 @@ pub const SSTableWriter = struct {
 
         var sm = try key_mod.OwnedInternalKey.cloneFrom(self.allocator, self.first_key.?.asView());
         errdefer sm.deinit(self.allocator);
-        const lg = try key_mod.OwnedInternalKey.cloneFrom(self.allocator, self.last_key.?.asView());
+        const lg = try key_mod.OwnedInternalKey.cloneFrom(self.allocator, last_ik_view);
         return .{
             .file_num = self.file_num,
             .file_size = self.offset,
@@ -557,6 +600,67 @@ pub const SSTableReader = struct {
             }
         }
         return best;
+    }
+
+    pub const ExistsResult = struct {
+        found: bool = false,
+        deleted: bool = false,
+        seq: u64 = 0,
+        range_del_seq: u64 = 0,
+    };
+
+    /// Zero-allocation point existence check (min/max -> Bloom -> pinned block binary search).
+    pub fn exists(
+        self: *const SSTableReader,
+        user_key: []const u8,
+        snapshot: u64,
+        bcache: ?*cache_mod.BlockCache,
+    ) !ExistsResult {
+        var res = ExistsResult{
+            .range_del_seq = self.maxRangeDeleteSeq(user_key, snapshot),
+        };
+
+        if (std.mem.order(u8, user_key, self.meta.first_key.user_key) == .lt or
+            std.mem.order(u8, user_key, self.meta.last_key.user_key) == .gt)
+        {
+            return res;
+        }
+
+        if (!bloom.mayContain(self.filter, user_key)) {
+            return res;
+        }
+
+        const lo = self.pointIndexSeek(user_key);
+        if (lo >= self.point_index.len) return res;
+
+        var blk_idx = lo;
+        while (blk_idx < self.point_index.len) : (blk_idx += 1) {
+            var pinned = try self.readDataBlockPinned(self.point_index[blk_idx].handle, bcache);
+            if (block.findPointInternalKey(pinned.data, user_key, snapshot)) |fp| {
+                pinned.release();
+                switch (fp) {
+                    .found => |f| {
+                        res.found = true;
+                        res.seq = f.seq;
+                        res.deleted = f.deleted;
+                        return res;
+                    },
+                    .passed => return res,
+                    .not_found => {},
+                }
+            } else |err| {
+                pinned.release();
+                if (err != error.KeyTooLongForFastPath) return err;
+                const fallback = try self.get(self.allocator, user_key, snapshot, bcache);
+                if (fallback.value) |v| self.allocator.free(v);
+                res.found = fallback.found;
+                res.deleted = fallback.deleted;
+                res.seq = fallback.seq;
+                return res;
+            }
+            if (std.mem.order(u8, self.pointIndexKey(blk_idx), user_key) == .gt) break;
+        }
+        return res;
     }
 
     pub const PinnedLookupResult = struct {

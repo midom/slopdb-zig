@@ -33,7 +33,7 @@ pub const Options = struct {
     max_cte_iterations: i64 = 100_000,
     max_cte_rows: i64 = 1_000_000,
     hash_memtable: bool = false,
-    write_buffer_size: usize = 4 * 1024 * 1024,
+    write_buffer_size: usize = 8 * 1024 * 1024,
     block_size: usize = default_page_size,
     page_size: usize = 0, // 0 = reuse stored setting or default 4096
     max_levels: usize = max_levels,

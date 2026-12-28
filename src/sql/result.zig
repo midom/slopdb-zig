@@ -142,8 +142,10 @@ pub const KVEntry = struct {
 };
 
 /// Buffers uncommitted transaction writes and merges them with a pinned LSMTree MVCC snapshot.
+/// Uses an internal ArenaAllocator that retains capacity across transactions for zero-malloc/free batch commits.
 pub const TxOverlay = struct {
     allocator: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
     writes: std.ArrayList(TxWrite),
     // Maps key -> index in `writes` of the most recent write for that key
     latest: std.StringHashMap(usize),
@@ -151,24 +153,22 @@ pub const TxOverlay = struct {
     pub fn init(allocator: std.mem.Allocator) TxOverlay {
         return .{
             .allocator = allocator,
+            .arena = std.heap.ArenaAllocator.init(allocator),
             .writes = .empty,
             .latest = std.StringHashMap(usize).init(allocator),
         };
     }
 
     pub fn deinit(self: *TxOverlay) void {
-        self.clear();
         self.writes.deinit(self.allocator);
         self.latest.deinit();
+        self.arena.deinit();
     }
 
     pub fn clear(self: *TxOverlay) void {
-        for (self.writes.items) |w| {
-            self.allocator.free(w.key);
-            self.allocator.free(w.value);
-        }
         self.writes.clearRetainingCapacity();
         self.latest.clearRetainingCapacity();
+        _ = self.arena.reset(.retain_capacity);
     }
 
     pub fn mark(self: *const TxOverlay) usize {
@@ -178,33 +178,42 @@ pub const TxOverlay = struct {
     /// Truncates writes back to `pos` (used for statement rollback & ROLLBACK TO SAVEPOINT).
     pub fn rollbackTo(self: *TxOverlay, pos: usize) !void {
         if (pos >= self.writes.items.len) return;
-        for (self.writes.items[pos..]) |w| {
-            self.allocator.free(w.key);
-            self.allocator.free(w.value);
-        }
         self.writes.items.len = pos;
         self.latest.clearRetainingCapacity();
+        if (pos == 0) {
+            _ = self.arena.reset(.retain_capacity);
+            return;
+        }
         for (self.writes.items, 0..) |w, i| {
             try self.latest.put(w.key, i);
         }
     }
 
     pub fn put(self: *TxOverlay, key: []const u8, value: []const u8, no_wal: bool) !void {
-        const k = try self.allocator.dupe(u8, key);
-        errdefer self.allocator.free(k);
-        const v = try self.allocator.dupe(u8, value);
-        errdefer self.allocator.free(v);
+        const aa = self.arena.allocator();
+        const k = try aa.dupe(u8, key);
+        const v = try aa.dupe(u8, value);
         const idx = self.writes.items.len;
         try self.writes.append(self.allocator, .{ .key = k, .value = v, .is_delete = false, .no_wal = no_wal });
         try self.latest.put(k, idx);
     }
 
     pub fn delete(self: *TxOverlay, key: []const u8, no_wal: bool) !void {
-        const k = try self.allocator.dupe(u8, key);
-        errdefer self.allocator.free(k);
+        const aa = self.arena.allocator();
+        const k = try aa.dupe(u8, key);
         const idx = self.writes.items.len;
         try self.writes.append(self.allocator, .{ .key = k, .value = &.{}, .is_delete = true, .no_wal = no_wal });
         try self.latest.put(k, idx);
+    }
+
+    /// Zero-allocation existence check checking private writes first, then LSM via reader_slot.
+    pub fn existsWithSlot(self: *const TxOverlay, lsm: *lsm_mod.LSMTree, snap: u64, key: []const u8, reader_slot: ?usize) !bool {
+        if (self.writes.items.len > 0) {
+            if (self.latest.get(key)) |idx| {
+                return !self.writes.items[idx].is_delete;
+            }
+        }
+        return lsm.existsWithSlot(key, snap, reader_slot);
     }
 
     /// Point lookup checking private writes first, then falling back to LSM at `snap`.
