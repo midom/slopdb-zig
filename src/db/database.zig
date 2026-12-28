@@ -642,6 +642,27 @@ pub const Session = struct {
         return self.execParsed(&parsed, params);
     }
 
+    /// Compiles and caches a prepared statement bound to this session.
+    /// Multiple threads may each open their own `Session` via `db.newSession()` and
+    /// prepare/execute statements concurrently against the same `Database`.
+    pub fn prepare(self: *Session, sql_text: []const u8) !*PreparedStmt {
+        var parsed = try parser.parse(self.allocator, sql_text, .{
+            .dialect = self.dialect,
+            .mysql_quoting = self.mysql_quoting,
+        });
+        errdefer parsed.deinit();
+
+        const ps = try self.allocator.create(PreparedStmt);
+        ps.* = .{
+            .allocator = self.allocator,
+            .session = self,
+            .parsed = parsed,
+            .plan = .none,
+            .schema_version = 0,
+        };
+        return ps;
+    }
+
     pub fn execParsed(self: *Session, parsed: *const ast.ParsedStatement, params: []const Value) !ExecResult {
         self.activity_rec.setQueryFast(self.db.io, .active, parsed.raw_sql);
         defer self.activity_rec.setStateFast(
@@ -1193,6 +1214,116 @@ pub const Session = struct {
         }
         if (!was_in_tx) try self.commit(.default);
         return total;
+    }
+};
+
+/// Thread-local prepared statement bound to a `Session`.
+/// Avoids SQL re-parsing and plan-cache lookups on repeated executions, and supports
+/// zero-header-allocation `queryRowInto` for high-throughput embedded point reads.
+pub const PreparedStmt = struct {
+    allocator: std.mem.Allocator,
+    session: *Session,
+    parsed: ast.ParsedStatement,
+    plan: prepared_plan.CompiledPlan,
+    schema_version: u64,
+
+    pub fn close(self: *PreparedStmt) void {
+        self.plan.deinit(self.allocator);
+        self.parsed.deinit();
+        self.allocator.destroy(self);
+    }
+
+    fn ensurePlanLocked(self: *PreparedStmt) void {
+        const cat = &self.session.db.catalog;
+        if (self.schema_version == cat.version) return;
+        self.plan.deinit(self.allocator);
+        self.plan = prepared_plan.compilePlan(self.allocator, &self.parsed, cat, self.session.current_schema) catch .none;
+        self.schema_version = cat.version;
+    }
+
+    pub fn exec(self: *PreparedStmt, params: []const Value) !ExecResult {
+        const sess = self.session;
+        if (!sess.tx_aborted and sess.db.replication == null and params.len > 0 and self.parsed.stmt == .query and self.parsed.stmt.query.locking.mode == .none) {
+            var fast_snap: ?lsm_mod.SnapshotHandle = null;
+            const snap = if (sess.in_tx and sess.isolation == .repeatable_read) blk: {
+                if (sess.consistent_snapshot == null) {
+                    sess.consistent_snapshot = try sess.db.lsm.snapshot();
+                }
+                break :blk sess.consistent_snapshot.?;
+            } else blk: {
+                const fh = try sess.db.lsm.acquireFastSnapshot();
+                fast_snap = fh;
+                break :blk fh.seq;
+            };
+            defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
+
+            sess.db.catalog_mu.lockSharedUncancelable(sess.db.io);
+            self.ensurePlanLocked();
+            if (self.plan == .point_select) {
+                defer sess.db.catalog_mu.unlockShared(sess.db.io);
+                return prepared_plan.execPointSelectPlan(
+                    self.allocator,
+                    &self.plan.point_select,
+                    &sess.overlay,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                );
+            }
+            sess.db.catalog_mu.unlockShared(sess.db.io);
+        }
+        return sess.execParsed(&self.parsed, params);
+    }
+
+    /// Executes a point lookup directly into caller-owned `out_row`, avoiding `ExecResult`
+    /// and column-header allocations. Returns `true` if a row was found.
+    pub fn queryRowInto(self: *PreparedStmt, params: []const Value, out_row: []Value) !bool {
+        const sess = self.session;
+        if (!sess.tx_aborted and sess.db.replication == null and params.len > 0 and self.parsed.stmt == .query and self.parsed.stmt.query.locking.mode == .none) {
+            var fast_snap: ?lsm_mod.SnapshotHandle = null;
+            const snap = if (sess.in_tx and sess.isolation == .repeatable_read) blk: {
+                if (sess.consistent_snapshot == null) {
+                    sess.consistent_snapshot = try sess.db.lsm.snapshot();
+                }
+                break :blk sess.consistent_snapshot.?;
+            } else blk: {
+                const fh = try sess.db.lsm.acquireFastSnapshot();
+                fast_snap = fh;
+                break :blk fh.seq;
+            };
+            defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
+
+            sess.db.catalog_mu.lockSharedUncancelable(sess.db.io);
+            self.ensurePlanLocked();
+            if (self.plan == .point_select) {
+                defer sess.db.catalog_mu.unlockShared(sess.db.io);
+                return prepared_plan.execPointSelectInto(
+                    self.allocator,
+                    &self.plan.point_select,
+                    &sess.overlay,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    out_row,
+                );
+            }
+            sess.db.catalog_mu.unlockShared(sess.db.io);
+        }
+
+        // General fallback for non-point queries
+        var res = try sess.execParsed(&self.parsed, params);
+        defer res.deinit();
+        if (res.rows.items.len == 0) return false;
+        const row = res.rows.items[0];
+        if (out_row.len < row.len) return error.BufferTooSmall;
+        for (row, 0..) |*v, i| {
+            out_row[i].deinit(self.allocator);
+            out_row[i] = v.*;
+            v.* = .null_val;
+        }
+        return true;
     }
 };
 

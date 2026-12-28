@@ -118,44 +118,39 @@ export PG_PASS=secret
 
 ### Built-in Benchmarks
 ```bash
-./zig-out/bin/zlopdb bench select --rows 10000 --queries 5000
+./zig-out/bin/zlopdb bench select --rows 50000 --threads 18 --seconds 4 --mmap-cache
+./zig-out/bin/zlopdb bench select --rows 50000 --threads 18 --seconds 4 --mmap-cache --reuse-results
 ./zig-out/bin/zlopdb bench write --rows 100000 --batch 1 --threads 18 --no-wal-fsync
 ./zig-out/bin/zlopdb bench tpcc --warehouses 1 --txns 1000 --no-wal-fsync
 ./zig-out/bin/zlopdb bench tpch --scale 0.01
 ```
 
-### Embedded C API
+### Embedded C API (Single- and Multi-Threaded)
+Share one `zlopdb_t *` across worker threads; each thread opens its own `zlopdb_session_t *` and prepared statements:
+
 ```c
 #include <stdio.h>
 #include "zlopdb.h"
 
 int main(void) {
     zlopdb_t *db = zlopdb_open("./c_example.db", ZLOPDB_OPEN_NO_WAL_SYNC);
-    zlopdb_result_free(zlopdb_exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"));
-    zlopdb_result_free(zlopdb_exec(db, "INSERT INTO t VALUES (1, 'hello')"));
-    zlopdb_result_t *res = zlopdb_exec(db, "SELECT id, v FROM t");
+    zlopdb_session_t *sess = zlopdb_session_open(db);
+
+    zlopdb_result_free(zlopdb_session_exec(sess, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"));
+    zlopdb_result_free(zlopdb_session_exec(sess, "INSERT INTO t VALUES (1, 'hello')"));
+
+    zlopdb_stmt_t *stmt = zlopdb_prepare(sess, "SELECT id, v FROM t WHERE id = ?");
+    zlopdb_stmt_bind_int64(stmt, 0, 1);
+    zlopdb_result_t *res = zlopdb_stmt_exec(stmt);
     printf("id=%lld v=%s\n", zlopdb_result_int64(res, 0, 0), zlopdb_result_text(res, 0, 1));
+
     zlopdb_result_free(res);
+    zlopdb_stmt_close(stmt);
+    zlopdb_session_close(sess);
     zlopdb_close(db);
     return 0;
 }
 ```
-
----
-
-## Performance Snapshot (18 Threads, Apple M5 Max)
-
-Measured over live TCP wire servers (`ReleaseFast`, 10,000 rows + secondary index, 18 concurrent client connections with prepared statements, `--no-wal-fsync`):
-
-| Workload (18 threads) | Go `slopdb` QPS | Zig `zlopdb` QPS | Ratio | Zig p50 / p99 |
-| :--- | ---: | ---: | :---: | ---: |
-| **MySQL PK Point Lookup** | 94,171 | **124,955** | **1.33x** | 137 / 264 µs |
-| **MySQL Secondary Index Lookup** | 84,435 | **100,425** | **1.19x** | 173 / 315 µs |
-| **MySQL PK Range Scan (20 rows)** | 80,880 | **113,625** | **1.40x** | 153 / 263 µs |
-| **MySQL Disjoint `UPDATE`** | 86,489 | **90,367** | **1.04x** | 177 / 335 µs |
-| **MySQL Mixed 80R/20W OLTP** | 91,486 | **121,194** | **1.32x** | 140 / 253 µs |
-| **Postgres `pgx/v5` PK Lookup** | 53,863 | **128,024** | **2.38x** | 137 / 219 µs |
-| **Postgres `pgx/v5` Disjoint `UPDATE`** | 46,257 | **90,935** | **1.97x** | 177 / 325 µs |
 
 ---
 

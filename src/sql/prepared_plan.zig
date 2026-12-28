@@ -441,6 +441,26 @@ pub fn execDeletePkPlan(
     return res;
 }
 
+fn encodePointKeyStack(
+    allocator: std.mem.Allocator,
+    plan: *const PointSelectPlan,
+    coerced: Value,
+    stack_buf: *[128]u8,
+    heap_buf: *std.ArrayList(u8),
+) ![]const u8 {
+    // Fast zero-alloc stack path for integer PKs (11-byte prefix + 1-byte tag 0x01 + 8-byte big-endian)
+    if (coerced == .integer) {
+        @memcpy(stack_buf[0..11], &plan.row_prefix);
+        stack_buf[11] = 0x01; // integer tag (matches value.appendClusteredValue)
+        const enc_u: u64 = @as(u64, @bitCast(coerced.integer)) ^ (@as(u64, 1) << 63);
+        std.mem.writeInt(u64, stack_buf[12..20], enc_u, .big);
+        return stack_buf[0..20];
+    }
+    try heap_buf.appendSlice(allocator, &plan.row_prefix);
+    try value_mod.appendClusteredValue(heap_buf, allocator, coerced, plan.pk_collation);
+    return heap_buf.items;
+}
+
 /// Executes a compiled parameterized point-select plan directly against `TxOverlay`/`LSMTree` with zero AST interpretation!
 pub fn execPointSelectPlan(
     allocator: std.mem.Allocator,
@@ -453,6 +473,7 @@ pub fn execPointSelectPlan(
 ) !ExecResult {
     var res = ExecResult.init(allocator);
     errdefer res.deinit();
+    try res.columns.ensureTotalCapacity(allocator, plan.proj_names.len);
     for (plan.proj_names, 0..) |nm, i| {
         try res.addColumn(nm, plan.proj_specs[i]);
     }
@@ -463,24 +484,87 @@ pub fn execPointSelectPlan(
     var coerced = value_mod.coerceForColumn(allocator, pv, plan.pk_type_spec, dialect) catch return res;
     defer coerced.deinit(allocator);
 
-    var kbuf: std.ArrayList(u8) = .empty;
-    defer kbuf.deinit(allocator);
-    try kbuf.appendSlice(allocator, &plan.row_prefix);
-    try value_mod.appendClusteredValue(&kbuf, allocator, coerced, plan.pk_collation);
+    var stack_key: [128]u8 = undefined;
+    var heap_key: std.ArrayList(u8) = .empty;
+    defer heap_key.deinit(allocator);
+    const key_slice = try encodePointKeyStack(allocator, plan, coerced, &stack_key, &heap_key);
 
-    if (try overlay.get(allocator, lsm, snap, kbuf.items)) |row_bytes| {
+    if (try overlay.get(allocator, lsm, snap, key_slice)) |row_bytes| {
         defer allocator.free(row_bytes);
         const full_row = try value_mod.decodeRow(allocator, row_bytes, plan.num_table_cols);
         defer value_mod.freeRow(allocator, full_row);
         const out_row = try allocator.alloc(Value, plan.proj_slots.len);
         @memset(out_row, .null_val);
         errdefer value_mod.freeRow(allocator, out_row);
+        // Move values directly when slot appears once (avoids copying BLOB/TEXT payloads!)
         for (plan.proj_slots, 0..) |slot, oi| {
-            out_row[oi] = try full_row[slot].clone(allocator);
+            var duplicated = false;
+            for (plan.proj_slots[oi + 1 ..]) |later| {
+                if (later == slot) {
+                    duplicated = true;
+                    break;
+                }
+            }
+            if (duplicated) {
+                out_row[oi] = try full_row[slot].clone(allocator);
+            } else {
+                out_row[oi] = full_row[slot];
+                full_row[slot] = .null_val;
+            }
         }
         try res.addRow(out_row);
     }
     return res;
+}
+
+/// Zero-header-allocation point-select execution writing directly into caller-owned `out_row`.
+/// Caller owns any allocated Values written into `out_row` (free previous values before reuse).
+pub fn execPointSelectInto(
+    allocator: std.mem.Allocator,
+    plan: *const PointSelectPlan,
+    overlay: *const TxOverlay,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    out_row: []Value,
+) !bool {
+    if (out_row.len < plan.proj_slots.len) return error.BufferTooSmall;
+    if (plan.param_idx >= params.len) return error.MissingParameter;
+    const pv = params[plan.param_idx];
+    if (pv.isNull()) return false;
+
+    var coerced = value_mod.coerceForColumn(allocator, pv, plan.pk_type_spec, dialect) catch return false;
+    defer coerced.deinit(allocator);
+
+    var stack_key: [128]u8 = undefined;
+    var heap_key: std.ArrayList(u8) = .empty;
+    defer heap_key.deinit(allocator);
+    const key_slice = try encodePointKeyStack(allocator, plan, coerced, &stack_key, &heap_key);
+
+    const row_bytes = (try overlay.get(allocator, lsm, snap, key_slice)) orelse return false;
+    defer allocator.free(row_bytes);
+
+    const full_row = try value_mod.decodeRow(allocator, row_bytes, plan.num_table_cols);
+    defer value_mod.freeRow(allocator, full_row);
+
+    for (plan.proj_slots, 0..) |slot, oi| {
+        var duplicated = false;
+        for (plan.proj_slots[oi + 1 ..]) |later| {
+            if (later == slot) {
+                duplicated = true;
+                break;
+            }
+        }
+        out_row[oi].deinit(allocator);
+        if (duplicated) {
+            out_row[oi] = try full_row[slot].clone(allocator);
+        } else {
+            out_row[oi] = full_row[slot];
+            full_row[slot] = .null_val;
+        }
+    }
+    return true;
 }
 
 /// Per-session prepared plan cache keyed by SQL text, automatically invalidated when `catalog.version` advances.

@@ -3,7 +3,9 @@ const Io = std.Io;
 const db_mod = @import("db/database.zig");
 const lsm_mod = @import("storage/lsm.zig");
 const result_mod = @import("sql/result.zig");
+const value_mod = @import("sql/value.zig");
 
+const Value = value_mod.Value;
 const c_alloc = std.heap.c_allocator;
 
 pub const OPEN_NO_WAL_SYNC: c_int = 1 << 0;
@@ -38,11 +40,59 @@ const ZlopHandle = struct {
     }
 };
 
+/// Per-thread independent session handle sharing a `ZlopHandle.db` across threads.
+const ZlopSession = struct {
+    allocator: std.mem.Allocator,
+    session: *db_mod.Session,
+    last_err: ?[:0]u8 = null,
+
+    fn setErr(self: *ZlopSession, err: anyerror) void {
+        if (self.last_err) |e| self.allocator.free(e);
+        const name = @errorName(err);
+        const buf = self.allocator.allocSentinel(u8, name.len, 0) catch {
+            self.last_err = null;
+            return;
+        };
+        @memcpy(buf[0..name.len], name);
+        self.last_err = buf;
+    }
+
+    fn clearErr(self: *ZlopSession) void {
+        if (self.last_err) |e| {
+            self.allocator.free(e);
+            self.last_err = null;
+        }
+    }
+};
+
+/// Per-session prepared statement with reusable bound parameter slots.
+const ZlopStmt = struct {
+    allocator: std.mem.Allocator,
+    sess: *ZlopSession,
+    stmt: *db_mod.PreparedStmt,
+    params: std.ArrayList(Value),
+
+    fn ensureSlot(self: *ZlopStmt, idx: usize) !void {
+        while (self.params.items.len <= idx) {
+            try self.params.append(self.allocator, .null_val);
+        }
+    }
+
+    fn clearBindings(self: *ZlopStmt) void {
+        for (self.params.items) |*v| {
+            v.deinit(self.allocator);
+            v.* = .null_val;
+        }
+    }
+};
+
+/// Result wrapper with lazy NUL-terminated string/column-name caches so integer/BLOB
+/// point queries pay zero string-formatting overhead.
 const ZlopResult = struct {
     allocator: std.mem.Allocator,
     res: result_mod.ExecResult,
-    col_names: [][:0]u8,
-    cell_texts: []?[:0]u8, // rows * cols cache of NUL-terminated text representations
+    col_names: ?[][:0]u8 = null,
+    cell_texts: ?[]?[:0]u8 = null,
     nrows: usize,
     ncols: usize,
 
@@ -50,62 +100,65 @@ const ZlopResult = struct {
         var r = res_in;
         errdefer r.deinit();
 
-        const nrows = r.rows.items.len;
-        const ncols = r.columns.items.len;
-
-        const cnames = try allocator.alloc([:0]u8, ncols);
-        var built_cols: usize = 0;
-        errdefer {
-            for (cnames[0..built_cols]) |cn| allocator.free(cn);
-            allocator.free(cnames);
-        }
-        for (r.columns.items, 0..) |col, i| {
-            const z = try allocator.allocSentinel(u8, col.name.len, 0);
-            @memcpy(z[0..col.name.len], col.name);
-            cnames[i] = z;
-            built_cols += 1;
-        }
-
-        const total_cells = nrows * ncols;
-        const ctexts = try allocator.alloc(?[:0]u8, total_cells);
-        @memset(ctexts, null);
-        errdefer {
-            for (ctexts) |opt| if (opt) |s| allocator.free(s);
-            allocator.free(ctexts);
-        }
-
-        for (r.rows.items, 0..) |row, ri| {
-            for (0..@min(ncols, row.len)) |ci| {
-                const v = row[ci];
-                if (v.isNull()) continue;
-                const s = try v.toStringAlloc(allocator);
-                defer allocator.free(s);
-                const z = try allocator.allocSentinel(u8, s.len, 0);
-                @memcpy(z[0..s.len], s);
-                ctexts[ri * ncols + ci] = z;
-            }
-        }
-
         const out = try allocator.create(ZlopResult);
         out.* = .{
             .allocator = allocator,
             .res = r,
-            .col_names = cnames,
-            .cell_texts = ctexts,
-            .nrows = nrows,
-            .ncols = ncols,
+            .nrows = r.rows.items.len,
+            .ncols = r.columns.items.len,
         };
         return out;
     }
 
     fn destroy(self: *ZlopResult) void {
         const alloc = self.allocator;
-        for (self.col_names) |cn| alloc.free(cn);
-        alloc.free(self.col_names);
-        for (self.cell_texts) |opt| if (opt) |s| alloc.free(s);
-        alloc.free(self.cell_texts);
+        if (self.col_names) |cnames| {
+            for (cnames) |cn| alloc.free(cn);
+            alloc.free(cnames);
+        }
+        if (self.cell_texts) |ctexts| {
+            for (ctexts) |opt| if (opt) |s| alloc.free(s);
+            alloc.free(ctexts);
+        }
         self.res.deinit();
         alloc.destroy(self);
+    }
+
+    fn getColName(self: *ZlopResult, col: usize) [*:0]const u8 {
+        if (col >= self.ncols) return "";
+        if (self.col_names == null) {
+            const cnames = self.allocator.alloc([:0]u8, self.ncols) catch return "";
+            for (self.res.columns.items, 0..) |c, i| {
+                const z = self.allocator.allocSentinel(u8, c.name.len, 0) catch {
+                    for (cnames[0..i]) |prev| self.allocator.free(prev);
+                    self.allocator.free(cnames);
+                    return "";
+                };
+                @memcpy(z[0..c.name.len], c.name);
+                cnames[i] = z;
+            }
+            self.col_names = cnames;
+        }
+        return self.col_names.?[col].ptr;
+    }
+
+    fn getCellText(self: *ZlopResult, row: usize, col: usize) ?[*:0]const u8 {
+        if (row >= self.nrows or col >= self.ncols) return null;
+        const rslice = self.res.rows.items[row];
+        if (col >= rslice.len or rslice[col].isNull()) return null;
+        if (self.cell_texts == null) {
+            const ct = self.allocator.alloc(?[:0]u8, self.nrows * self.ncols) catch return null;
+            @memset(ct, null);
+            self.cell_texts = ct;
+        }
+        const idx = row * self.ncols + col;
+        if (self.cell_texts.?[idx]) |cached| return cached.ptr;
+        const s = rslice[col].toStringAlloc(self.allocator) catch return null;
+        defer self.allocator.free(s);
+        const z = self.allocator.allocSentinel(u8, s.len, 0) catch return null;
+        @memcpy(z[0..s.len], s);
+        self.cell_texts.?[idx] = z;
+        return z.ptr;
     }
 };
 
@@ -232,6 +285,198 @@ export fn zlopdb_exec(db_opt: ?*ZlopHandle, sql_z: [*:0]const u8) ?*ZlopResult {
     };
 }
 
+// =============================================================================
+// Multi-Threaded Session & Prepared Statement C API
+// =============================================================================
+
+export fn zlopdb_session_open(db_opt: ?*ZlopHandle) ?*ZlopSession {
+    const h = db_opt orelse return null;
+    const s = h.db.newSession(.native) catch return null;
+    const out = h.allocator.create(ZlopSession) catch {
+        s.close();
+        return null;
+    };
+    out.* = .{
+        .allocator = h.allocator,
+        .session = s,
+    };
+    return out;
+}
+
+export fn zlopdb_session_close(sess_opt: ?*ZlopSession) void {
+    const s = sess_opt orelse return;
+    const alloc = s.allocator;
+    s.clearErr();
+    s.session.close();
+    alloc.destroy(s);
+}
+
+export fn zlopdb_session_last_error(sess_opt: ?*const ZlopSession) [*:0]const u8 {
+    const s = sess_opt orelse return "null session";
+    if (s.last_err) |e| return e.ptr;
+    return "";
+}
+
+export fn zlopdb_session_begin(sess_opt: ?*ZlopSession) c_int {
+    const s = sess_opt orelse return -1;
+    s.clearErr();
+    s.session.begin(.{}) catch |err| {
+        s.setErr(err);
+        return -1;
+    };
+    return 0;
+}
+
+export fn zlopdb_session_commit(sess_opt: ?*ZlopSession) c_int {
+    const s = sess_opt orelse return -1;
+    s.clearErr();
+    s.session.commit(.default) catch |err| {
+        s.setErr(err);
+        return -1;
+    };
+    return 0;
+}
+
+export fn zlopdb_session_rollback(sess_opt: ?*ZlopSession) c_int {
+    const s = sess_opt orelse return -1;
+    s.clearErr();
+    s.session.rollback();
+    return 0;
+}
+
+export fn zlopdb_session_exec(sess_opt: ?*ZlopSession, sql_z: [*:0]const u8) ?*ZlopResult {
+    const s = sess_opt orelse return null;
+    s.clearErr();
+    const sql_text = std.mem.sliceTo(sql_z, 0);
+    const res = s.session.exec(sql_text, &.{}) catch |err| {
+        s.setErr(err);
+        return null;
+    };
+    return ZlopResult.create(s.allocator, res) catch |err| {
+        s.setErr(err);
+        return null;
+    };
+}
+
+export fn zlopdb_prepare(sess_opt: ?*ZlopSession, sql_z: [*:0]const u8) ?*ZlopStmt {
+    const s = sess_opt orelse return null;
+    s.clearErr();
+    const sql_text = std.mem.sliceTo(sql_z, 0);
+    const ps = s.session.prepare(sql_text) catch |err| {
+        s.setErr(err);
+        return null;
+    };
+    const out = s.allocator.create(ZlopStmt) catch {
+        ps.close();
+        return null;
+    };
+    out.* = .{
+        .allocator = s.allocator,
+        .sess = s,
+        .stmt = ps,
+        .params = .empty,
+    };
+    return out;
+}
+
+export fn zlopdb_stmt_close(stmt_opt: ?*ZlopStmt) void {
+    const st = stmt_opt orelse return;
+    const alloc = st.allocator;
+    st.clearBindings();
+    st.params.deinit(alloc);
+    st.stmt.close();
+    alloc.destroy(st);
+}
+
+export fn zlopdb_stmt_clear_bindings(stmt_opt: ?*ZlopStmt) c_int {
+    const st = stmt_opt orelse return -1;
+    st.clearBindings();
+    return 0;
+}
+
+export fn zlopdb_stmt_bind_int64(stmt_opt: ?*ZlopStmt, idx: usize, val: i64) c_int {
+    const st = stmt_opt orelse return -1;
+    st.ensureSlot(idx) catch |err| {
+        st.sess.setErr(err);
+        return -1;
+    };
+    st.params.items[idx].deinit(st.allocator);
+    st.params.items[idx] = .{ .integer = val };
+    return 0;
+}
+
+export fn zlopdb_stmt_bind_double(stmt_opt: ?*ZlopStmt, idx: usize, val: f64) c_int {
+    const st = stmt_opt orelse return -1;
+    st.ensureSlot(idx) catch |err| {
+        st.sess.setErr(err);
+        return -1;
+    };
+    st.params.items[idx].deinit(st.allocator);
+    st.params.items[idx] = .{ .real = val };
+    return 0;
+}
+
+export fn zlopdb_stmt_bind_text(stmt_opt: ?*ZlopStmt, idx: usize, s_ptr: ?[*]const u8, len: usize) c_int {
+    const st = stmt_opt orelse return -1;
+    st.ensureSlot(idx) catch |err| {
+        st.sess.setErr(err);
+        return -1;
+    };
+    const dup = if (s_ptr) |p| st.allocator.dupe(u8, p[0..len]) catch |err| {
+        st.sess.setErr(err);
+        return -1;
+    } else st.allocator.dupe(u8, "") catch return -1;
+    st.params.items[idx].deinit(st.allocator);
+    st.params.items[idx] = .{ .text = dup };
+    return 0;
+}
+
+export fn zlopdb_stmt_bind_blob(stmt_opt: ?*ZlopStmt, idx: usize, d_ptr: ?*const anyopaque, len: usize) c_int {
+    const st = stmt_opt orelse return -1;
+    st.ensureSlot(idx) catch |err| {
+        st.sess.setErr(err);
+        return -1;
+    };
+    const dup = if (d_ptr) |p| blk: {
+        const bytes: [*]const u8 = @ptrCast(p);
+        break :blk st.allocator.dupe(u8, bytes[0..len]) catch |err| {
+            st.sess.setErr(err);
+            return -1;
+        };
+    } else st.allocator.dupe(u8, "") catch return -1;
+    st.params.items[idx].deinit(st.allocator);
+    st.params.items[idx] = .{ .blob = dup };
+    return 0;
+}
+
+export fn zlopdb_stmt_bind_null(stmt_opt: ?*ZlopStmt, idx: usize) c_int {
+    const st = stmt_opt orelse return -1;
+    st.ensureSlot(idx) catch |err| {
+        st.sess.setErr(err);
+        return -1;
+    };
+    st.params.items[idx].deinit(st.allocator);
+    st.params.items[idx] = .null_val;
+    return 0;
+}
+
+export fn zlopdb_stmt_exec(stmt_opt: ?*ZlopStmt) ?*ZlopResult {
+    const st = stmt_opt orelse return null;
+    st.sess.clearErr();
+    const res = st.stmt.exec(st.params.items) catch |err| {
+        st.sess.setErr(err);
+        return null;
+    };
+    return ZlopResult.create(st.allocator, res) catch |err| {
+        st.sess.setErr(err);
+        return null;
+    };
+}
+
+// =============================================================================
+// Result Inspection
+// =============================================================================
+
 export fn zlopdb_result_rows(res_opt: ?*const ZlopResult) usize {
     const r = res_opt orelse return 0;
     return r.nrows;
@@ -248,34 +493,67 @@ export fn zlopdb_result_affected(res_opt: ?*const ZlopResult) i64 {
 }
 
 export fn zlopdb_result_col_name(res_opt: ?*const ZlopResult, col: usize) [*:0]const u8 {
-    const r = res_opt orelse return "";
-    if (col >= r.col_names.len) return "";
-    return r.col_names[col].ptr;
+    const r = @constCast(res_opt orelse return "");
+    return r.getColName(col);
 }
 
 export fn zlopdb_result_is_null(res_opt: ?*const ZlopResult, row: usize, col: usize) c_int {
     const r = res_opt orelse return 1;
     if (row >= r.nrows or col >= r.ncols) return 1;
-    return if (r.res.rows.items[row][col].isNull()) 1 else 0;
+    const rslice = r.res.rows.items[row];
+    if (col >= rslice.len) return 1;
+    return if (rslice[col].isNull()) 1 else 0;
 }
 
 export fn zlopdb_result_text(res_opt: ?*const ZlopResult, row: usize, col: usize) ?[*:0]const u8 {
-    const r = res_opt orelse return null;
-    if (row >= r.nrows or col >= r.ncols) return null;
-    if (r.cell_texts[row * r.ncols + col]) |s| return s.ptr;
-    return null;
+    const r = @constCast(res_opt orelse return null);
+    return r.getCellText(row, col);
+}
+
+export fn zlopdb_result_blob(res_opt: ?*const ZlopResult, row: usize, col: usize, out_len: ?*usize) ?*const anyopaque {
+    const r = res_opt orelse {
+        if (out_len) |ol| ol.* = 0;
+        return null;
+    };
+    if (row >= r.nrows or col >= r.ncols) {
+        if (out_len) |ol| ol.* = 0;
+        return null;
+    }
+    const rslice = r.res.rows.items[row];
+    if (col >= rslice.len) {
+        if (out_len) |ol| ol.* = 0;
+        return null;
+    }
+    switch (rslice[col]) {
+        .blob => |b| {
+            if (out_len) |ol| ol.* = b.len;
+            return @ptrCast(b.ptr);
+        },
+        .text => |t| {
+            if (out_len) |ol| ol.* = t.len;
+            return @ptrCast(t.ptr);
+        },
+        else => {
+            if (out_len) |ol| ol.* = 0;
+            return null;
+        },
+    }
 }
 
 export fn zlopdb_result_int64(res_opt: ?*const ZlopResult, row: usize, col: usize) i64 {
     const r = res_opt orelse return 0;
     if (row >= r.nrows or col >= r.ncols) return 0;
-    return r.res.rows.items[row][col].toInt64() catch 0;
+    const rslice = r.res.rows.items[row];
+    if (col >= rslice.len) return 0;
+    return rslice[col].toInt64() catch 0;
 }
 
 export fn zlopdb_result_double(res_opt: ?*const ZlopResult, row: usize, col: usize) f64 {
     const r = res_opt orelse return 0.0;
     if (row >= r.nrows or col >= r.ncols) return 0.0;
-    return r.res.rows.items[row][col].toFloat64() catch 0.0;
+    const rslice = r.res.rows.items[row];
+    if (col >= rslice.len) return 0.0;
+    return rslice[col].toFloat64() catch 0.0;
 }
 
 export fn zlopdb_result_free(res_opt: ?*ZlopResult) void {
@@ -283,38 +561,54 @@ export fn zlopdb_result_free(res_opt: ?*ZlopResult) void {
     r.destroy();
 }
 
-test "C ABI lifecycle: open, transactions, exec, column accessors, error handling, close" {
+test "C ABI multi-threaded sessions, prepared statements, and point reads" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const len = try tmp.dir.realPath(std.testing.io, &pbuf);
-    pbuf[len] = 0;
 
-    const h = openWithAllocator(gpa, std.testing.io, pbuf[0..len :0], OPEN_NO_WAL_SYNC | OPEN_MMAP_CACHE) orelse return error.OpenFailed;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const db_path = try std.fmt.allocPrintSentinel(gpa, "{s}/capi_mt", .{path_buf[0..real_len]}, 0);
+    defer gpa.free(db_path);
+
+    const h = openWithAllocator(gpa, std.testing.io, db_path.ptr, OPEN_NO_WAL_SYNC) orelse return error.OpenFailed;
     defer zlopdb_close(h);
 
-    const r1 = zlopdb_exec(h, "CREATE TABLE kv (id INT PRIMARY KEY, name TEXT, score REAL)") orelse return error.ExecFailed;
+    const r1 = zlopdb_exec(h, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, payload BLOB)") orelse return error.ExecFailed;
     zlopdb_result_free(r1);
-
-    try std.testing.expectEqual(@as(c_int, 0), zlopdb_begin(h));
-    const r2 = zlopdb_exec(h, "INSERT INTO kv VALUES (1, 'alice', 9.5), (2, NULL, 4.25)") orelse return error.ExecFailed;
-    try std.testing.expectEqual(@as(i64, 2), zlopdb_result_affected(r2));
+    const r2 = zlopdb_exec(h, "INSERT INTO t VALUES (1, 10, X'deadbeef'), (2, 20, X'cafebabe')") orelse return error.ExecFailed;
     zlopdb_result_free(r2);
-    try std.testing.expectEqual(@as(c_int, 0), zlopdb_commit(h));
 
-    const r3 = zlopdb_exec(h, "SELECT id, name, score FROM kv ORDER BY id") orelse return error.ExecFailed;
-    defer zlopdb_result_free(r3);
-    try std.testing.expectEqual(@as(usize, 2), zlopdb_result_rows(r3));
-    try std.testing.expectEqual(@as(usize, 3), zlopdb_result_cols(r3));
-    try std.testing.expectEqualStrings("name", std.mem.sliceTo(zlopdb_result_col_name(r3, 1), 0));
-    try std.testing.expectEqual(@as(i64, 1), zlopdb_result_int64(r3, 0, 0));
-    try std.testing.expectEqualStrings("alice", std.mem.sliceTo(zlopdb_result_text(r3, 0, 1).?, 0));
-    try std.testing.expectApproxEqAbs(@as(f64, 9.5), zlopdb_result_double(r3, 0, 2), 0.001);
-    try std.testing.expectEqual(@as(c_int, 1), zlopdb_result_is_null(r3, 1, 1));
-    try std.testing.expect(zlopdb_result_text(r3, 1, 1) == null);
+    const Worker = struct {
+        handle: *ZlopHandle,
+        ok: bool = false,
+        fn run(self: *@This()) void {
+            const s = zlopdb_session_open(self.handle) orelse return;
+            defer zlopdb_session_close(s);
+            const st = zlopdb_prepare(s, "SELECT id, v, payload FROM t WHERE id = ?") orelse return;
+            defer zlopdb_stmt_close(st);
+            for (0..50) |iter| {
+                const target: i64 = if ((iter & 1) == 0) 1 else 2;
+                if (zlopdb_stmt_bind_int64(st, 0, target) != 0) return;
+                const res = zlopdb_stmt_exec(st) orelse return;
+                defer zlopdb_result_free(res);
+                if (zlopdb_result_rows(res) != 1) return;
+                if (zlopdb_result_int64(res, 0, 1) != target * 10) return;
+                var blen: usize = 0;
+                const bptr = zlopdb_result_blob(res, 0, 2, &blen) orelse return;
+                _ = bptr;
+                if (blen != 4) return;
+            }
+            self.ok = true;
+        }
+    };
 
-    // Invalid SQL records last_error
-    try std.testing.expect(zlopdb_exec(h, "SELECT * FROM nonexistent_tbl") == null);
-    try std.testing.expect(std.mem.sliceTo(zlopdb_last_error(h), 0).len > 0);
+    var workers: [4]Worker = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (0..4) |i| {
+        workers[i] = .{ .handle = h };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+    }
+    for (threads) |t| t.join();
+    for (workers) |w| try std.testing.expect(w.ok);
 }

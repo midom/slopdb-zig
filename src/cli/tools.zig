@@ -37,7 +37,7 @@ pub const BENCH_USAGE =
     \\Usage: zlopdb bench <subcommand> [options]
     \\
     \\Subcommands:
-    \\  select   [--rows N] [--queries N] [--dir PATH] [--mmap-cache] [--mysql host:port] [--postgres host:port] [--user U]
+    \\  select   [--rows N] [--queries N] [--threads N] [--seconds S] [--reuse-results] [--dir PATH] [--mmap-cache] [--mysql host:port] [--postgres host:port] [--user U]
     \\  write    [--rows N] [--batch N] [--threads N] [--dir PATH] [--no-wal-fsync] [--mmap-cache]
     \\  tpcc     [--warehouses N] [--txns N] [--dir PATH] [--no-wal-fsync]
     \\  tpch     [--scale F] [--dir PATH] [--query Q1..Q22]
@@ -115,6 +115,9 @@ fn pct(sorted: []const u64, p: f64) f64 {
 pub const SelectBenchConfig = struct {
     rows: usize = 5000,
     queries: usize = 1000,
+    threads: usize = 1,
+    seconds: u64 = 0, // if > 0, run timed multi-worker point-read benchmark (small_rows 256B schema)
+    reuse_results: bool = false,
     dir: ?[]const u8 = null,
     mmap_cache: bool = false,
     mysql_addr: ?[]const u8 = null,
@@ -132,6 +135,14 @@ pub fn runSelectBench(allocator: std.mem.Allocator, io: Io, args: []const []cons
         } else if (std.mem.eql(u8, args[i], "--queries") and i + 1 < args.len) {
             i += 1;
             cfg.queries = try std.fmt.parseInt(usize, args[i], 10);
+        } else if ((std.mem.eql(u8, args[i], "--threads") or std.mem.eql(u8, args[i], "--workers")) and i + 1 < args.len) {
+            i += 1;
+            cfg.threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--seconds") and i + 1 < args.len) {
+            i += 1;
+            cfg.seconds = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--reuse-results")) {
+            cfg.reuse_results = true;
         } else if (std.mem.eql(u8, args[i], "--dir") and i + 1 < args.len) {
             i += 1;
             cfg.dir = args[i];
@@ -156,7 +167,204 @@ pub fn runSelectBench(allocator: std.mem.Allocator, io: Io, args: []const []cons
         try runRemoteWireSelectBench(allocator, io, addr, true, cfg.user, cfg.queries);
         return;
     }
+    if (cfg.threads > 1 or cfg.seconds > 0) {
+        try execConcurrentPointReadBench(allocator, io, cfg, true);
+        return;
+    }
     try execSelectBench(allocator, io, cfg, true);
+}
+
+const PointReadWorkerCtx = struct {
+    db: *Database,
+    io: Io,
+    tid: usize,
+    rows: usize,
+    reuse_results: bool,
+    warmup_done: *std.atomic.Value(bool),
+    stop_flag: *std.atomic.Value(bool),
+    queries: u64 = 0,
+    lats: std.ArrayList(u64) = .empty,
+    err: ?anyerror = null,
+};
+
+fn pointReadWorkerFn(ctx: *PointReadWorkerCtx) void {
+    const sess = ctx.db.newSession(.native) catch |e| {
+        ctx.err = e;
+        return;
+    };
+    defer sess.close();
+
+    const stmt = sess.prepare("SELECT id, v, payload FROM small_rows WHERE id = ?") catch |e| {
+        ctx.err = e;
+        return;
+    };
+    defer stmt.close();
+
+    var prng = std.Random.DefaultPrng.init(@as(u64, ctx.tid) *% 0x9e3779b97f4a7c15 +% 1337);
+    const rnd = prng.random();
+    const max_id: usize = @max(1, ctx.rows);
+
+    var out_row = [_]Value{ .null_val, .null_val, .null_val };
+    defer for (&out_row) |*v| v.deinit(ctx.db.allocator);
+
+    var local_q: u64 = 0;
+    var sample_ctr: u64 = 0;
+    while (!ctx.stop_flag.load(.acquire)) {
+        const id: i64 = @intCast(rnd.intRangeAtMost(usize, 1, max_id));
+        const expected_v: i64 = id *% 37 +% 11;
+        const param = [_]Value{.{ .integer = id }};
+
+        const measuring = ctx.warmup_done.load(.acquire);
+        const take_sample = measuring and ((sample_ctr & 63) == 0) and ctx.lats.items.len < 65536;
+        const qt0: i128 = if (take_sample) Io.Clock.awake.now(ctx.io).nanoseconds else 0;
+
+        if (ctx.reuse_results) {
+            const found = stmt.queryRowInto(&param, &out_row) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            if (!found or out_row[0] != .integer or out_row[0].integer != id or out_row[1] != .integer or out_row[1].integer != expected_v or out_row[2] != .blob or out_row[2].blob.len != 240) {
+                ctx.err = error.DataMismatch;
+                return;
+            }
+        } else {
+            var res = stmt.exec(&param) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer res.deinit();
+            if (res.rows.items.len != 1) {
+                ctx.err = error.DataMismatch;
+                return;
+            }
+            const r = res.rows.items[0];
+            if (r[0] != .integer or r[0].integer != id or r[1] != .integer or r[1].integer != expected_v or r[2] != .blob or r[2].blob.len != 240) {
+                ctx.err = error.DataMismatch;
+                return;
+            }
+        }
+
+        if (measuring) {
+            local_q += 1;
+            sample_ctr += 1;
+            if (take_sample) {
+                const dt: u64 = @intCast(@max(0, Io.Clock.awake.now(ctx.io).nanoseconds - qt0));
+                ctx.lats.append(ctx.db.allocator, dt) catch {};
+            }
+        }
+    }
+    ctx.queries = local_q;
+}
+
+/// Multi-worker embedded point-read benchmark matching slopdb's `select-bench` 256-byte row fixture.
+pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: SelectBenchConfig, verbose: bool) !void {
+    const owned_dir: ?[]u8 = if (cfg.dir == null) try makeTempDirPath(allocator, io, "selectbench_mt") else null;
+    defer if (owned_dir) |od| {
+        Io.Dir.cwd().deleteTree(io, od) catch {};
+        allocator.free(od);
+    };
+    const dir_path = cfg.dir orelse owned_dir.?;
+
+    var opts = lsm_mod.Options{ .disable_wal_sync = true };
+    if (cfg.mmap_cache) opts.block_cache_memory = .mmap;
+
+    const db = try Database.open(allocator, io, dir_path, opts);
+    defer db.close() catch {};
+
+    // Seed 256-byte logical rows (BIGINT id + BIGINT v + 240-byte BLOB)
+    {
+        const sess = try db.newSession(.native);
+        defer sess.close();
+        var r = try sess.exec("CREATE TABLE IF NOT EXISTS small_rows (id BIGINT PRIMARY KEY, v BIGINT NOT NULL, payload BLOB NOT NULL)", &.{});
+        r.deinit();
+
+        const ins = try sess.prepare("INSERT INTO small_rows VALUES (?, ?, ?)");
+        defer ins.close();
+
+        var payload: [240]u8 = @splat(0x5a);
+        const load_t0 = Io.Clock.awake.now(io).nanoseconds;
+        var loaded: usize = 0;
+        while (loaded < cfg.rows) {
+            const chunk = @min(@as(usize, 2000), cfg.rows - loaded);
+            try sess.begin(.{});
+            for (0..chunk) |j| {
+                const id: i64 = @intCast(loaded + j + 1);
+                std.mem.writeInt(i64, payload[0..8], id, .little);
+                const params = [_]Value{
+                    .{ .integer = id },
+                    .{ .integer = id *% 37 +% 11 },
+                    .{ .blob = &payload },
+                };
+                var ir = try ins.exec(&params);
+                ir.deinit();
+            }
+            try sess.commit(.default);
+            loaded += chunk;
+        }
+        try db.lsm.flush();
+        const load_ms = @as(f64, @floatFromInt(Io.Clock.awake.now(io).nanoseconds - load_t0)) / 1_000_000.0;
+        if (verbose) printOut(allocator, "selectbench: loaded {d} rows (256B logical, flushed to SST) in {d:.2} ms\n", .{ cfg.rows, load_ms });
+    }
+
+    const nthreads = @max(1, cfg.threads);
+    const measure_s = if (cfg.seconds > 0) cfg.seconds else 4;
+
+    var warmup_done = std.atomic.Value(bool).init(false);
+    var stop_flag = std.atomic.Value(bool).init(false);
+
+    const ctxs = try allocator.alloc(PointReadWorkerCtx, nthreads);
+    defer {
+        for (ctxs) |*c| c.lats.deinit(allocator);
+        allocator.free(ctxs);
+    }
+    const handles = try allocator.alloc(std.Thread, nthreads);
+    defer allocator.free(handles);
+
+    for (0..nthreads) |t| {
+        ctxs[t] = .{
+            .db = db,
+            .io = io,
+            .tid = t,
+            .rows = cfg.rows,
+            .reuse_results = cfg.reuse_results,
+            .warmup_done = &warmup_done,
+            .stop_flag = &stop_flag,
+        };
+        handles[t] = try std.Thread.spawn(.{}, pointReadWorkerFn, .{&ctxs[t]});
+    }
+
+    io.sleep(.fromMilliseconds(1000), .awake) catch {};
+    const t0 = Io.Clock.awake.now(io).nanoseconds;
+    warmup_done.store(true, .release);
+    io.sleep(.fromMilliseconds(@intCast(measure_s * 1000)), .awake) catch {};
+    stop_flag.store(true, .release);
+    const t1 = Io.Clock.awake.now(io).nanoseconds;
+
+    for (handles) |h| h.join();
+    for (ctxs) |c| if (c.err) |e| return e;
+
+    var total_q: u64 = 0;
+    var all_lats: std.ArrayList(u64) = .empty;
+    defer all_lats.deinit(allocator);
+    for (ctxs) |c| {
+        total_q += c.queries;
+        try all_lats.appendSlice(allocator, c.lats.items);
+    }
+    sortNs(all_lats.items);
+    const elapsed_s = @as(f64, @floatFromInt(@max(1, t1 - t0))) / 1e9;
+    const qps = @as(f64, @floatFromInt(total_q)) / elapsed_s;
+    if (verbose) {
+        printOut(allocator, "selectbench ({d} threads, {s}, {d:.2}s): {d} queries -> {d:.0} QPS | p50={d:.2}us p95={d:.2}us p99={d:.2}us\n", .{
+            nthreads,
+            if (cfg.reuse_results) "queryRowInto" else "exec",
+            elapsed_s,
+            total_q,
+            qps,
+            pct(all_lats.items, 0.50),
+            pct(all_lats.items, 0.95),
+            pct(all_lats.items, 0.99),
+        });
+    }
 }
 
 fn runRemoteWireSelectBench(allocator: std.mem.Allocator, io: Io, addr: []const u8, is_pg: bool, user: []const u8, queries: usize) !void {
