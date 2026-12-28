@@ -223,6 +223,18 @@ pub const TxOverlay = struct {
         return lsm.getAtWithSlot(allocator, key, snap, reader_slot);
     }
 
+    /// Zero-copy point lookup returning a `PinnedValue` directly inside the BlockCache when possible.
+    pub fn getPinnedWithSlot(self: *const TxOverlay, allocator: std.mem.Allocator, lsm: *lsm_mod.LSMTree, snap: u64, key: []const u8, reader_slot: ?usize) !?@import("../storage/cache.zig").PinnedValue {
+        if (self.writes.items.len > 0) {
+            if (self.latest.get(key)) |idx| {
+                const w = self.writes.items[idx];
+                if (w.is_delete) return null;
+                return .{ .value = w.value };
+            }
+        }
+        return lsm.getPinnedWithSlot(allocator, key, snap, reader_slot);
+    }
+
     /// Scans `[lower, upper)` merging private writes over LSM snapshot `snap`, sorted ascending by key.
     pub fn scanRange(
         self: *const TxOverlay,

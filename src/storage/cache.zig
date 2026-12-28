@@ -61,6 +61,16 @@ pub const PinnedBlock = struct {
     }
 };
 
+/// Zero-copy view of a value slice residing either inside a pinned BlockCache block or an owned heap buffer.
+pub const PinnedValue = struct {
+    value: []const u8,
+    pin: PinnedBlock = .{ .data = &.{} },
+
+    pub fn release(self: *PinnedValue) void {
+        self.pin.release();
+    }
+};
+
 const MmapArena = struct {
     buf: []align(std.heap.page_size_min) u8,
     slot_size: usize,

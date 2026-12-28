@@ -1412,6 +1412,123 @@ pub const LSMTree = struct {
         return self.getAt(allocator, user_key, self.currentSequence());
     }
 
+    /// Zero-copy point lookup returning a `PinnedValue` pointing directly into the BlockCache
+    /// (zero heap allocations on SSTable cache hits!).
+    pub fn getPinnedWithSlot(self: *LSMTree, allocator: std.mem.Allocator, user_key: []const u8, snapshot_in: u64, reader_slot: ?usize) !?cache_mod.PinnedValue {
+        var used_slot = false;
+        if (reader_slot) |sidx| {
+            self.reader_slots[sidx].active.store(1, .seq_cst);
+            if (self.writer_waiting.load(.seq_cst) == 0) {
+                used_slot = true;
+            } else {
+                self.reader_slots[sidx].active.store(0, .release);
+                self.mu.lockSharedUncancelable(self.io);
+            }
+        } else {
+            self.mu.lockSharedUncancelable(self.io);
+        }
+        defer {
+            if (used_slot) {
+                self.reader_slots[reader_slot.?].active.store(0, .release);
+            } else {
+                self.mu.unlockShared(self.io);
+            }
+        }
+
+        const snap = @min(snapshot_in, self.seq_num.load(.acquire));
+        var best_found = false;
+        var best_deleted = false;
+        var best_seq: u64 = 0;
+        var best_pin: cache_mod.PinnedValue = .{ .value = &.{} };
+        errdefer best_pin.release();
+        var best_range_seq: u64 = 0;
+
+        // 1. Active Memtable + Immutable Memtable (zero-cost skip when empty!)
+        if (self.mem.count() > 0) {
+            const mr = try self.mem.get(allocator, user_key, snap);
+            if (mr.range_del_seq > best_range_seq) best_range_seq = mr.range_del_seq;
+            if (mr.found) {
+                best_found = true;
+                best_deleted = mr.deleted;
+                best_seq = mr.seq;
+                if (mr.value) |v| {
+                    best_pin = .{ .value = v, .pin = .{ .data = v, .owned_allocator = allocator } };
+                }
+            }
+        }
+        if (self.imm) |im| {
+            const ir = try im.get(allocator, user_key, snap);
+            if (ir.range_del_seq > best_range_seq) best_range_seq = ir.range_del_seq;
+            if (ir.found) {
+                if (!best_found or ir.seq > best_seq) {
+                    best_pin.release();
+                    best_pin = .{ .value = &.{} };
+                    best_found = true;
+                    best_deleted = ir.deleted;
+                    best_seq = ir.seq;
+                    if (ir.value) |v| {
+                        best_pin = .{ .value = v, .pin = .{ .data = v, .owned_allocator = allocator } };
+                    }
+                } else if (ir.value) |v| {
+                    allocator.free(v);
+                }
+            }
+        }
+
+        // 2. Levels L0..L6 (zero-copy pinned reads!)
+        var trigger_seek_level: ?usize = null;
+        for (0..options_mod.max_levels) |lv| {
+            const files = self.levels[lv].items;
+            var i: usize = files.len;
+            while (i > 0) {
+                i -= 1;
+                const fm = &files[i];
+                if (best_found and fm.max_seq <= best_seq and !fm.has_range_deletes) continue;
+                if (!fm.has_range_deletes) {
+                    if (std.mem.order(u8, user_key, fm.smallest.user_key) == .lt or
+                        std.mem.order(u8, user_key, fm.largest.user_key) == .gt) continue;
+                }
+                const reader = self.readers.get(fm.number) orelse continue;
+                var tr = try reader.getPinned(allocator, user_key, snap, self.block_cache);
+                if (tr.range_del_seq > best_range_seq) best_range_seq = tr.range_del_seq;
+                if (tr.found) {
+                    if (!best_found or tr.seq > best_seq) {
+                        best_pin.release();
+                        best_found = true;
+                        best_deleted = tr.deleted;
+                        best_seq = tr.seq;
+                        best_pin = tr.pinned;
+                    } else {
+                        tr.release();
+                    }
+                } else if (self.opts.max_seek_compaction > 0 and lv + 1 < options_mod.max_levels) {
+                    const prev_seeks = @atomicRmw(u64, &fm.seeks, .Add, 1, .monotonic);
+                    if (prev_seeks + 1 >= self.opts.max_seek_compaction) {
+                        @atomicStore(u64, &fm.seeks, 0, .monotonic);
+                        trigger_seek_level = lv;
+                    }
+                }
+            }
+        }
+
+        if (trigger_seek_level) |slv| {
+            if (self.bg_thread != null) {
+                self.bg_mu.lockUncancelable(self.io);
+                if (self.bg_pending_seek_level == null) {
+                    self.bg_pending_seek_level = slv;
+                    self.bg_cond.signal(self.io);
+                }
+                self.bg_mu.unlock(self.io);
+            }
+        }
+
+        if (!best_found or best_deleted or best_range_seq > best_seq) {
+            best_pin.release();
+            return null;
+        }
+        return best_pin;
+    }
+
     pub fn getAt(self: *LSMTree, allocator: std.mem.Allocator, user_key: []const u8, snapshot_in: u64) !?[]u8 {
         return self.getAtWithSlot(allocator, user_key, snapshot_in, null);
     }

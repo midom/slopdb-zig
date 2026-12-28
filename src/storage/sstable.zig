@@ -559,6 +559,84 @@ pub const SSTableReader = struct {
         return best;
     }
 
+    pub const PinnedLookupResult = struct {
+        found: bool = false,
+        deleted: bool = false,
+        seq: u64 = 0,
+        pinned: cache_mod.PinnedValue = .{ .value = &.{} },
+        range_del_seq: u64 = 0,
+
+        pub fn release(self: *PinnedLookupResult) void {
+            self.pinned.release();
+        }
+    };
+
+    /// Zero-copy point lookup returning a value slice directly inside the pinned BlockCache block!
+    pub fn getPinned(
+        self: *const SSTableReader,
+        allocator: std.mem.Allocator,
+        user_key: []const u8,
+        snapshot: u64,
+        bcache: ?*cache_mod.BlockCache,
+    ) !PinnedLookupResult {
+        var res = PinnedLookupResult{
+            .range_del_seq = self.maxRangeDeleteSeq(user_key, snapshot),
+        };
+
+        if (std.mem.order(u8, user_key, self.meta.first_key.user_key) == .lt or
+            std.mem.order(u8, user_key, self.meta.last_key.user_key) == .gt)
+        {
+            return res;
+        }
+
+        if (!bloom.mayContain(self.filter, user_key)) {
+            return res;
+        }
+
+        const lo = self.pointIndexSeek(user_key);
+        if (lo >= self.point_index.len) return res;
+
+        var blk_idx = lo;
+        while (blk_idx < self.point_index.len) : (blk_idx += 1) {
+            var pinned = try self.readDataBlockPinned(self.point_index[blk_idx].handle, bcache);
+            if (block.findPointInternalKey(pinned.data, user_key, snapshot)) |fp| {
+                switch (fp) {
+                    .found => |f| {
+                        res.found = true;
+                        res.seq = f.seq;
+                        res.deleted = f.deleted;
+                        if (f.deleted) {
+                            pinned.release();
+                        } else {
+                            res.pinned = .{ .value = f.value, .pin = pinned };
+                        }
+                        return res;
+                    },
+                    .passed => {
+                        pinned.release();
+                        return res;
+                    },
+                    .not_found => {
+                        pinned.release();
+                    },
+                }
+            } else |err| {
+                pinned.release();
+                if (err != error.KeyTooLongForFastPath) return err;
+                const fallback = try self.get(allocator, user_key, snapshot, bcache);
+                res.found = fallback.found;
+                res.deleted = fallback.deleted;
+                res.seq = fallback.seq;
+                if (fallback.value) |v| {
+                    res.pinned = .{ .value = v, .pin = .{ .data = v, .owned_allocator = allocator } };
+                }
+                return res;
+            }
+            if (std.mem.order(u8, self.pointIndexKey(blk_idx), user_key) == .gt) break;
+        }
+        return res;
+    }
+
     /// Point lookup for `user_key` at `snapshot` (returning the highest-seq visible version).
     pub fn get(
         self: *const SSTableReader,

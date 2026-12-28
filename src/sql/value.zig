@@ -600,6 +600,175 @@ pub fn decodeRow(allocator: std.mem.Allocator, data: []const u8, num_cols: usize
     return out;
 }
 
+/// Decodes a single encoded Value into `slot`, reusing existing heap buffer in-place when
+/// tag and byte length match (zero heap allocations on repeated point reads!).
+fn decodeValueReuse(allocator: std.mem.Allocator, data: []const u8, slot: *Value) !usize {
+    if (data.len == 0) return error.CorruptRow;
+    const tag = data[0];
+    var pos: usize = 1;
+    switch (tag) {
+        0 => {
+            slot.deinit(allocator);
+            slot.* = .null_val;
+            return pos;
+        },
+        1 => {
+            if (pos + 8 > data.len) return error.CorruptRow;
+            const iv = std.mem.readInt(i64, data[pos..][0..8], .little);
+            slot.deinit(allocator);
+            slot.* = .{ .integer = iv };
+            return pos + 8;
+        },
+        2 => {
+            if (pos + 8 > data.len) return error.CorruptRow;
+            const bits = std.mem.readInt(u64, data[pos..][0..8], .little);
+            slot.deinit(allocator);
+            slot.* = .{ .real = @bitCast(bits) };
+            return pos + 8;
+        },
+        3 => {
+            const dl = varint.decode(data[pos..]) catch return error.CorruptRow;
+            pos += dl.bytes_read;
+            const len: usize = @intCast(dl.value);
+            if (pos + len > data.len) return error.CorruptRow;
+            if (slot.* == .text and slot.text.len == len) {
+                @memcpy(slot.text, data[pos .. pos + len]);
+            } else {
+                slot.deinit(allocator);
+                slot.* = .{ .text = try allocator.dupe(u8, data[pos .. pos + len]) };
+            }
+            return pos + len;
+        },
+        4 => {
+            const dl = varint.decode(data[pos..]) catch return error.CorruptRow;
+            pos += dl.bytes_read;
+            const len: usize = @intCast(dl.value);
+            if (pos + len > data.len) return error.CorruptRow;
+            if (slot.* == .blob and slot.blob.len == len) {
+                @memcpy(slot.blob, data[pos .. pos + len]);
+            } else {
+                slot.deinit(allocator);
+                slot.* = .{ .blob = try allocator.dupe(u8, data[pos .. pos + len]) };
+            }
+            return pos + len;
+        },
+        5 => {
+            if (pos + 8 > data.len) return error.CorruptRow;
+            const uv = std.mem.readInt(u64, data[pos..][0..8], .little);
+            slot.deinit(allocator);
+            slot.* = .{ .unsigned = uv };
+            return pos + 8;
+        },
+        6 => {
+            const dl = varint.decode(data[pos..]) catch return error.CorruptRow;
+            pos += dl.bytes_read;
+            const len: usize = @intCast(dl.value);
+            if (pos + len > data.len) return error.CorruptRow;
+            if (slot.* == .decimal and slot.decimal.len == len) {
+                @memcpy(slot.decimal, data[pos .. pos + len]);
+            } else {
+                slot.deinit(allocator);
+                slot.* = .{ .decimal = try allocator.dupe(u8, data[pos .. pos + len]) };
+            }
+            return pos + len;
+        },
+        7 => {
+            const dl = varint.decode(data[pos..]) catch return error.CorruptRow;
+            pos += dl.bytes_read;
+            const len: usize = @intCast(dl.value);
+            if (pos + len > data.len) return error.CorruptRow;
+            if (slot.* == .json and slot.json.len == len) {
+                @memcpy(slot.json, data[pos .. pos + len]);
+            } else {
+                slot.deinit(allocator);
+                slot.* = .{ .json = try allocator.dupe(u8, data[pos .. pos + len]) };
+            }
+            return pos + len;
+        },
+        else => return error.CorruptRow,
+    }
+}
+
+inline fn skipEncodedValue(data: []const u8) !usize {
+    if (data.len == 0) return error.CorruptRow;
+    const tag = data[0];
+    var pos: usize = 1;
+    return switch (tag) {
+        0 => pos,
+        1, 2, 5 => if (pos + 8 <= data.len) pos + 8 else error.CorruptRow,
+        3, 4, 6, 7 => blk: {
+            const dl = varint.decode(data[pos..]) catch return error.CorruptRow;
+            pos += dl.bytes_read;
+            const len: usize = @intCast(dl.value);
+            if (pos + len > data.len) return error.CorruptRow;
+            break :blk pos + len;
+        },
+        else => error.CorruptRow,
+    };
+}
+
+/// Zero-allocation projected row decoder: decodes directly into caller-owned `out_row`,
+/// reusing existing BLOB/TEXT buffers in-place when lengths match!
+pub fn decodeRowProjectedReuse(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    num_table_cols: usize,
+    proj_slots: []const usize,
+    out_row: []Value,
+) !void {
+    // Fast path: identity projection [0, 1, 2, ..., k-1] (e.g. SELECT id, v, payload ...)
+    var is_identity = true;
+    for (proj_slots, 0..) |s, i| {
+        if (s != i) {
+            is_identity = false;
+            break;
+        }
+    }
+    if (is_identity) {
+        var pos: usize = 0;
+        var col: usize = 0;
+        while (col < proj_slots.len) : (col += 1) {
+            if (pos < data.len) {
+                pos += try decodeValueReuse(allocator, data[pos..], &out_row[col]);
+            } else {
+                out_row[col].deinit(allocator);
+                out_row[col] = .null_val;
+            }
+        }
+        return;
+    }
+
+    // General projection: record byte offset of each column on stack, then decode only projected slots
+    var col_offs: [128]usize = undefined;
+    if (num_table_cols <= col_offs.len) {
+        var pos: usize = 0;
+        var col: usize = 0;
+        while (col < num_table_cols) : (col += 1) {
+            col_offs[col] = pos;
+            if (pos < data.len) {
+                pos += try skipEncodedValue(data[pos..]);
+            }
+        }
+        for (proj_slots, 0..) |slot, oi| {
+            if (slot < num_table_cols and col_offs[slot] < data.len) {
+                _ = try decodeValueReuse(allocator, data[col_offs[slot]..], &out_row[oi]);
+            } else {
+                out_row[oi].deinit(allocator);
+                out_row[oi] = .null_val;
+            }
+        }
+        return;
+    }
+
+    // Very wide tables (>128 cols): fallback to decodeRow
+    const full_row = try decodeRow(allocator, data, num_table_cols);
+    defer freeRow(allocator, full_row);
+    for (proj_slots, 0..) |slot, oi| {
+        out_row[oi].deinit(allocator);
+        out_row[oi] = try full_row[slot].clone(allocator);
+    }
+}
+
 pub fn freeRow(allocator: std.mem.Allocator, row: []Value) void {
     for (row) |*v| v.deinit(allocator);
     allocator.free(row);

@@ -490,36 +490,20 @@ pub fn execPointSelectPlan(
     defer heap_key.deinit(allocator);
     const key_slice = try encodePointKeyStack(allocator, plan, coerced, &stack_key, &heap_key);
 
-    if (try overlay.getWithSlot(allocator, lsm, snap, key_slice, reader_slot)) |row_bytes| {
-        defer allocator.free(row_bytes);
-        const full_row = try value_mod.decodeRow(allocator, row_bytes, plan.num_table_cols);
-        defer value_mod.freeRow(allocator, full_row);
+    if (try overlay.getPinnedWithSlot(allocator, lsm, snap, key_slice, reader_slot)) |pinned_const| {
+        var pinned = pinned_const;
+        defer pinned.release();
         const out_row = try allocator.alloc(Value, plan.proj_slots.len);
         @memset(out_row, .null_val);
         errdefer value_mod.freeRow(allocator, out_row);
-        // Move values directly when slot appears once (avoids copying BLOB/TEXT payloads!)
-        for (plan.proj_slots, 0..) |slot, oi| {
-            var duplicated = false;
-            for (plan.proj_slots[oi + 1 ..]) |later| {
-                if (later == slot) {
-                    duplicated = true;
-                    break;
-                }
-            }
-            if (duplicated) {
-                out_row[oi] = try full_row[slot].clone(allocator);
-            } else {
-                out_row[oi] = full_row[slot];
-                full_row[slot] = .null_val;
-            }
-        }
+        try value_mod.decodeRowProjectedReuse(allocator, pinned.value, plan.num_table_cols, plan.proj_slots, out_row);
         try res.addRow(out_row);
     }
     return res;
 }
 
-/// Zero-header-allocation point-select execution writing directly into caller-owned `out_row`.
-/// Caller owns any allocated Values written into `out_row` (free previous values before reuse).
+/// Zero-allocation point-select execution writing directly into caller-owned `out_row`.
+/// Uses pinned BlockCache slices and in-place Value buffer reuse (0 malloc / 0 free per query!).
 pub fn execPointSelectInto(
     allocator: std.mem.Allocator,
     plan: *const PointSelectPlan,
@@ -544,28 +528,10 @@ pub fn execPointSelectInto(
     defer heap_key.deinit(allocator);
     const key_slice = try encodePointKeyStack(allocator, plan, coerced, &stack_key, &heap_key);
 
-    const row_bytes = (try overlay.getWithSlot(allocator, lsm, snap, key_slice, reader_slot)) orelse return false;
-    defer allocator.free(row_bytes);
+    var pinned = (try overlay.getPinnedWithSlot(allocator, lsm, snap, key_slice, reader_slot)) orelse return false;
+    defer pinned.release();
 
-    const full_row = try value_mod.decodeRow(allocator, row_bytes, plan.num_table_cols);
-    defer value_mod.freeRow(allocator, full_row);
-
-    for (plan.proj_slots, 0..) |slot, oi| {
-        var duplicated = false;
-        for (plan.proj_slots[oi + 1 ..]) |later| {
-            if (later == slot) {
-                duplicated = true;
-                break;
-            }
-        }
-        out_row[oi].deinit(allocator);
-        if (duplicated) {
-            out_row[oi] = try full_row[slot].clone(allocator);
-        } else {
-            out_row[oi] = full_row[slot];
-            full_row[slot] = .null_val;
-        }
-    }
+    try value_mod.decodeRowProjectedReuse(allocator, pinned.value, plan.num_table_cols, plan.proj_slots, out_row);
     return true;
 }
 
