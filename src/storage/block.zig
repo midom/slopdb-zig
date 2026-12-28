@@ -354,6 +354,12 @@ inline fn peekRestartKey(data: []const u8, limit: usize, offset: usize) ![]const
 /// Binary-searches restart points and scans forward using a stack key buffer, returning a
 /// zero-copy value slice pointing directly into `data`.
 pub fn findPointInternalKey(data: []const u8, user_key: []const u8, snapshot: u64) !BlockPointResult {
+    return findPointInternalKeyWithHint(data, user_key, snapshot, null);
+}
+
+/// Same as `findPointInternalKey`, with an optional `est_frac` (`0..255`) interpolation hint
+/// that lands directly on the target restart interval on probe #1 (saving 2–3 DRAM misses/block!).
+pub fn findPointInternalKeyWithHint(data: []const u8, user_key: []const u8, snapshot: u64, est_frac: ?u8) !BlockPointResult {
     if (data.len < 4) return error.CorruptBlock;
     const num_restarts: usize = std.mem.readInt(u32, data[data.len - 4 ..][0..4], .little);
     const restarts_bytes = num_restarts * 4;
@@ -374,6 +380,39 @@ pub fn findPointInternalKey(data: []const u8, user_key: []const u8, snapshot: u6
     var lo: usize = 0;
     if (use_fast_target and num_restarts > 1) {
         var hi: usize = num_restarts - 1;
+        if (est_frac) |ef| {
+            const hint: usize = @min(hi, (@as(usize, ef) * num_restarts) >> 8);
+            const h_off: usize = std.mem.readInt(u32, data[restarts_offset + hint * 4 ..][0..4], .little);
+            if (h_off > restarts_offset) return error.CorruptBlock;
+            const h_key = try peekRestartKey(data, restarts_offset, h_off);
+            if (key_mod.InternalKey.compareEncoded(h_key, target_enc) == .lt) {
+                lo = hint;
+                if (hint < hi) {
+                    const n_off: usize = std.mem.readInt(u32, data[restarts_offset + (hint + 1) * 4 ..][0..4], .little);
+                    if (n_off > restarts_offset) return error.CorruptBlock;
+                    const n_key = try peekRestartKey(data, restarts_offset, n_off);
+                    if (key_mod.InternalKey.compareEncoded(n_key, target_enc) != .lt) {
+                        hi = hint;
+                    } else {
+                        lo = hint + 1;
+                    }
+                }
+            } else {
+                if (hint == 0) {
+                    hi = 0;
+                } else {
+                    const p_off: usize = std.mem.readInt(u32, data[restarts_offset + (hint - 1) * 4 ..][0..4], .little);
+                    if (p_off > restarts_offset) return error.CorruptBlock;
+                    const p_key = try peekRestartKey(data, restarts_offset, p_off);
+                    if (key_mod.InternalKey.compareEncoded(p_key, target_enc) == .lt) {
+                        lo = hint - 1;
+                        hi = hint - 1;
+                    } else {
+                        hi = hint - 1;
+                    }
+                }
+            }
+        }
         while (lo < hi) {
             const mid = (lo + hi + 1) >> 1;
             const roff: usize = std.mem.readInt(u32, data[restarts_offset + mid * 4 ..][0..4], .little);

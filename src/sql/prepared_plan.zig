@@ -989,12 +989,22 @@ pub fn execPointInSelectInto(
     reader_slot: ?usize,
     out_rows: [][]Value,
 ) !usize {
-    if (plan.pk_type_spec.col_type == .integer and plan.pk_type_spec.logical_type != .boolean and plan.param_indices.len <= 512 and overlay.writes.items.len == 0) {
-        var int_keys: [512]i64 = undefined;
+    if (plan.pk_type_spec.col_type == .integer and plan.pk_type_spec.logical_type != .boolean and overlay.writes.items.len == 0) {
+        const nkeys = plan.param_indices.len;
+        var stack_int_keys: [1024]i64 = undefined;
+        const heap_int_keys: ?[]i64 = if (nkeys > stack_int_keys.len) try allocator.alloc(i64, nkeys) else null;
+        defer if (heap_int_keys) |hk| allocator.free(hk);
+        const int_keys: []i64 = heap_int_keys orelse stack_int_keys[0..nkeys];
+
         var count: usize = 0;
         for (plan.param_indices) |pidx| {
             if (pidx >= params.len) return error.MissingParameter;
             const pv = params[pidx];
+            if (pv == .integer) {
+                int_keys[count] = pv.integer;
+                count += 1;
+                continue;
+            }
             if (pv.isNull()) continue;
             var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch continue;
             defer coerced.deinit(allocator);
@@ -1006,7 +1016,11 @@ pub fn execPointInSelectInto(
         const ks = int_keys[0..count];
         if (ks.len > 1) std.sort.pdq(i64, ks, {}, std.sort.asc(i64));
 
-        var enc_keys: [512][20]u8 = undefined;
+        var stack_enc_keys: [1024][20]u8 = undefined;
+        const heap_enc_keys: ?[][20]u8 = if (count > stack_enc_keys.len) try allocator.alloc([20]u8, count) else null;
+        defer if (heap_enc_keys) |he| allocator.free(he);
+        const enc_keys: [][20]u8 = heap_enc_keys orelse stack_enc_keys[0..count];
+
         var ucount: usize = 0;
         var prev_k: i64 = 0;
         for (ks, 0..) |k, idx| {
@@ -1079,13 +1093,23 @@ pub fn execPointInSelectPlan(
     }
     try res.rows.ensureTotalCapacity(allocator, plan.param_indices.len);
 
-    // Fast path for integer PKs (<= 512 keys): sort & deduplicate i64s on stack + 2-stage pipelined visit!
-    if (plan.pk_type_spec.col_type == .integer and plan.pk_type_spec.logical_type != .boolean and plan.param_indices.len <= 512) {
-        var int_keys: [512]i64 = undefined;
+    // Fast path for integer PKs (any batch size: stack for <= 1024, heap for > 1024): sort & deduplicate + 2-stage pipelined visit!
+    if (plan.pk_type_spec.col_type == .integer and plan.pk_type_spec.logical_type != .boolean) {
+        const nkeys = plan.param_indices.len;
+        var stack_int_keys: [1024]i64 = undefined;
+        const heap_int_keys: ?[]i64 = if (nkeys > stack_int_keys.len) try allocator.alloc(i64, nkeys) else null;
+        defer if (heap_int_keys) |hk| allocator.free(hk);
+        const int_keys: []i64 = heap_int_keys orelse stack_int_keys[0..nkeys];
+
         var count: usize = 0;
         for (plan.param_indices) |pidx| {
             if (pidx >= params.len) return error.MissingParameter;
             const pv = params[pidx];
+            if (pv == .integer) {
+                int_keys[count] = pv.integer;
+                count += 1;
+                continue;
+            }
             if (pv.isNull()) continue;
             var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch continue;
             defer coerced.deinit(allocator);
@@ -1098,7 +1122,11 @@ pub fn execPointInSelectPlan(
         if (ks.len > 1) std.sort.pdq(i64, ks, {}, std.sort.asc(i64));
 
         if (overlay.writes.items.len == 0) {
-            var enc_keys: [512][20]u8 = undefined;
+            var stack_enc_keys: [1024][20]u8 = undefined;
+            const heap_enc_keys: ?[][20]u8 = if (count > stack_enc_keys.len) try allocator.alloc([20]u8, count) else null;
+            defer if (heap_enc_keys) |he| allocator.free(he);
+            const enc_keys: [][20]u8 = heap_enc_keys orelse stack_enc_keys[0..count];
+
             var ucount: usize = 0;
             var prev_k: i64 = 0;
             for (ks, 0..) |k, idx| {
@@ -1251,6 +1279,33 @@ pub fn execPointSelectInto(
     if (plan.param_idx >= params.len) return error.MissingParameter;
     const pv = params[plan.param_idx];
     if (pv.isNull()) return false;
+
+    // Zero-refcount, lock-free direct-indexed fast path for integer PKs when overlay is clean!
+    if (overlay.writes.items.len == 0 and pv == .integer and plan.pk_type_spec.col_type == .integer and plan.pk_type_spec.logical_type != .boolean) {
+        var key_buf: [20]u8 = undefined;
+        @memcpy(key_buf[0..11], &plan.row_prefix);
+        key_buf[11] = 0x01;
+        const enc_u: u64 = @as(u64, @bitCast(pv.integer)) ^ (@as(u64, 1) << 63);
+        std.mem.writeInt(u64, key_buf[12..20], enc_u, .big);
+
+        const DecodeOneCtx = struct {
+            allocator: std.mem.Allocator,
+            num_table_cols: usize,
+            proj_slots: []const usize,
+            out_row: []Value,
+
+            fn onFound(c: *@This(), val_bytes: []const u8) !void {
+                try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, c.out_row);
+            }
+        };
+        var dctx = DecodeOneCtx{
+            .allocator = allocator,
+            .num_table_cols = plan.num_table_cols,
+            .proj_slots = plan.proj_slots,
+            .out_row = out_row,
+        };
+        return lsm.visitPoint20BWithSlot(allocator, &key_buf, snap, reader_slot, &dctx, DecodeOneCtx.onFound);
+    }
 
     var coerced = value_mod.coerceForColumn(allocator, pv, plan.pk_type_spec, dialect) catch return false;
     defer coerced.deinit(allocator);

@@ -366,6 +366,7 @@ pub const PointIndexEntry = struct {
     offset: u64,
     size: u32,
     key_end: u32,
+    cached_slot: std.atomic.Value(u64) = std.atomic.Value(u64).init(0), // packed (len_u16 << 48) | ptr_u48
 
     pub inline fn handle(self: PointIndexEntry) BlockHandle {
         return .{ .offset = self.offset, .size = self.size };
@@ -393,6 +394,9 @@ pub const SSTableReader = struct {
     point_index: []PointIndexEntry,
     point_index_keys: []u8,
     point_index_prefix_len: usize,
+    point_index_first_l: u64,
+    point_index_last_l: u64,
+    point_index_inv_span: f64,
     index_bytes: usize,
     meta: TableMeta,
 
@@ -401,7 +405,34 @@ pub const SSTableReader = struct {
         return self.point_index_keys[start..self.point_index[i].key_end];
     }
 
-    pub fn pointIndexSeek(self: *const SSTableReader, user_key: []const u8) usize {
+    /// 1-cycle hardware `fmul` interpolation guess for `point_index` (ideal for 8/16-wide `@prefetch`).
+    pub inline fn pointIndexGuess(self: *const SSTableReader, user_key: []const u8) usize {
+        const n = self.point_index.len;
+        if (n <= 16 or self.point_index_inv_span == 0.0 or user_key.len <= self.point_index_prefix_len) {
+            return n >> 1;
+        }
+        const leading = pointLeading(user_key[self.point_index_prefix_len..]);
+        if (leading <= self.point_index_first_l) return 0;
+        if (leading >= self.point_index_last_l) return n - 1;
+        const fguess = @as(f64, @floatFromInt(leading - self.point_index_first_l)) * self.point_index_inv_span;
+        return @min(n - 1, @as(usize, @intFromFloat(fguess)));
+    }
+
+    /// Estimates the key's byte-offset fraction (`0..255`) inside `point_index[blk_idx]`
+    /// using the already-L1-hot adjacent `point_index[blk_idx - 1]` and `point_index[blk_idx]` entries!
+    pub inline fn estimateBlockFrac(self: *const SSTableReader, blk_idx: usize, user_key: []const u8) u8 {
+        if (blk_idx == 0 or blk_idx >= self.point_index.len or user_key.len <= self.point_index_prefix_len) return 128;
+        const prev_l = self.point_index[blk_idx - 1].leading;
+        const cur_l = self.point_index[blk_idx].leading;
+        const key_l = pointLeading(user_key[self.point_index_prefix_len..]);
+        if (cur_l <= prev_l or key_l <= prev_l) return 0;
+        if (key_l >= cur_l) return 240;
+        const ratio = (@as(f64, @floatFromInt(key_l - prev_l)) / @as(f64, @floatFromInt(cur_l - prev_l))) * 255.0;
+        return @intFromFloat(ratio);
+    }
+
+    /// Resolves the exact block index starting from a precomputed/prefetched `guess`!
+    pub fn pointIndexSeekFromGuess(self: *const SSTableReader, user_key: []const u8, guess_in: usize) usize {
         const n = self.point_index.len;
         if (n == 0) return 0;
         const pfx = self.point_index_keys[0..self.point_index_prefix_len];
@@ -414,43 +445,34 @@ pub const SSTableReader = struct {
         var lo: usize = 0;
         var hi: usize = n;
 
-        // Interpolation + exponential bracketing fast-path: lands in ±1–2 blocks on 1st probe
-        // for sequential/uniform integer keys (2 probes instead of 15!), falling back to O(log N)!
-        if (n > 16) {
-            const first_l = self.point_index[0].leading;
-            const last_l = self.point_index[n - 1].leading;
-            if (leading > first_l and leading < last_l) {
-                const span: u128 = last_l - first_l;
-                const off: u128 = leading - first_l;
-                const guess: usize = @intCast((off * (n - 1)) / span);
-                const ge = self.point_index[guess];
-                if (ge.leading < leading or (ge.leading == leading and std.mem.order(u8, self.pointIndexKey(guess), user_key) == .lt)) {
-                    lo = guess + 1;
-                    var step: usize = 1;
-                    while (lo + step < hi) {
-                        const probe = lo + step;
-                        const pe = self.point_index[probe];
-                        if (pe.leading < leading or (pe.leading == leading and std.mem.order(u8, self.pointIndexKey(probe), user_key) == .lt)) {
-                            lo = probe + 1;
-                            step <<= 1;
-                        } else {
-                            hi = probe;
-                            break;
-                        }
+        if (n > 16 and guess_in < n) {
+            const ge = self.point_index[guess_in];
+            if (ge.leading < leading or (ge.leading == leading and std.mem.order(u8, self.pointIndexKey(guess_in), user_key) == .lt)) {
+                lo = guess_in + 1;
+                var step: usize = 1;
+                while (lo + step < hi) {
+                    const probe = lo + step;
+                    const pe = self.point_index[probe];
+                    if (pe.leading < leading or (pe.leading == leading and std.mem.order(u8, self.pointIndexKey(probe), user_key) == .lt)) {
+                        lo = probe + 1;
+                        step <<= 1;
+                    } else {
+                        hi = probe;
+                        break;
                     }
-                } else {
-                    hi = guess;
-                    var step: usize = 1;
-                    while (hi > step) {
-                        const probe = hi - step;
-                        const pe = self.point_index[probe];
-                        if (pe.leading < leading or (pe.leading == leading and std.mem.order(u8, self.pointIndexKey(probe), user_key) == .lt)) {
-                            lo = probe + 1;
-                            break;
-                        } else {
-                            hi = probe;
-                            step <<= 1;
-                        }
+                }
+            } else {
+                hi = guess_in;
+                var step: usize = 1;
+                while (hi > step) {
+                    const probe = hi - step;
+                    const pe = self.point_index[probe];
+                    if (pe.leading < leading or (pe.leading == leading and std.mem.order(u8, self.pointIndexKey(probe), user_key) == .lt)) {
+                        lo = probe + 1;
+                        break;
+                    } else {
+                        hi = probe;
+                        step <<= 1;
                     }
                 }
             }
@@ -466,6 +488,10 @@ pub const SSTableReader = struct {
             }
         }
         return lo;
+    }
+
+    pub fn pointIndexSeek(self: *const SSTableReader, user_key: []const u8) usize {
+        return self.pointIndexSeekFromGuess(user_key, self.pointIndexGuess(user_key));
     }
 
     pub fn open(allocator: std.mem.Allocator, io: Io, dir: Io.Dir, file_num: u64) !*SSTableReader {
@@ -559,6 +585,17 @@ pub const SSTableReader = struct {
 
         if (meta.filter_crc != crc32.checksum(filter_buf)) return error.CorruptSSTable;
 
+        var first_l: u64 = 0;
+        var last_l: u64 = 0;
+        var inv_span: f64 = 0.0;
+        if (pidx_list.items.len > 0) {
+            first_l = pidx_list.items[0].leading;
+            last_l = pidx_list.items[pidx_list.items.len - 1].leading;
+            if (pidx_list.items.len > 16 and last_l > first_l) {
+                inv_span = @as(f64, @floatFromInt(pidx_list.items.len - 1)) / @as(f64, @floatFromInt(last_l - first_l));
+            }
+        }
+
         const reader = try allocator.create(SSTableReader);
         reader.* = .{
             .allocator = allocator,
@@ -570,6 +607,9 @@ pub const SSTableReader = struct {
             .point_index = try pidx_list.toOwnedSlice(allocator),
             .point_index_keys = try pidx_keys.toOwnedSlice(allocator),
             .point_index_prefix_len = prefix_len,
+            .point_index_first_l = first_l,
+            .point_index_last_l = last_l,
+            .point_index_inv_span = inv_span,
             .index_bytes = @intCast(index_handle.size),
             .meta = meta,
         };
@@ -588,6 +628,15 @@ pub const SSTableReader = struct {
     /// Disk read + verify + cache insert after caller already verified a cache miss
     /// (avoids double-probing `BlockCache` and double-counting `misses`!).
     pub fn readDataBlockPinnedAfterMiss(self: *const SSTableReader, handle: BlockHandle, bcache: ?*cache_mod.BlockCache) !cache_mod.PinnedBlock {
+        return self.readDataBlockPinnedAfterMissWithSlot(handle, bcache, null);
+    }
+
+    pub fn readDataBlockPinnedAfterMissWithSlot(
+        self: *const SSTableReader,
+        handle: BlockHandle,
+        bcache: ?*cache_mod.BlockCache,
+        direct_slot: ?*std.atomic.Value(u64),
+    ) !cache_mod.PinnedBlock {
         if (handle.size < 5 or handle.offset + handle.size > self.file_size - footer_size) {
             return error.CorruptBlock;
         }
@@ -611,7 +660,7 @@ pub const SSTableReader = struct {
 
         if (codec == .none) {
             if (bcache) |bc| {
-                if (bc.putAndPin(self.file_num, handle.offset, payload)) |pinned| {
+                if (bc.putAndPinWithSlot(self.file_num, handle.offset, payload, direct_slot)) |pinned| {
                     return pinned;
                 }
             }
@@ -621,7 +670,7 @@ pub const SSTableReader = struct {
 
         const raw = try compression.decompress(self.allocator, codec, payload);
         if (bcache) |bc| {
-            if (bc.putAndPin(self.file_num, handle.offset, raw)) |pinned| {
+            if (bc.putAndPinWithSlot(self.file_num, handle.offset, raw, direct_slot)) |pinned| {
                 self.allocator.free(raw);
                 return pinned;
             }
@@ -796,7 +845,7 @@ pub const SSTableReader = struct {
                 false;
 
             if (!hit) {
-                var pinned = try self.readDataBlockPinnedAfterMiss(handle, bcache);
+                var pinned = try self.readDataBlockPinnedAfterMissWithSlot(handle, bcache, &self.point_index[blk_idx].cached_slot);
                 defer pinned.release();
                 try VisitState.run(&vs, pinned.data);
             }

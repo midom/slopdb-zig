@@ -430,6 +430,7 @@ pub const LSMTree = struct {
     levels: [options_mod.max_levels]std.ArrayList(FileMeta),
     readers: std.AutoHashMap(u64, *sstable_mod.SSTableReader),
     block_cache: *cache_mod.BlockCache,
+    has_any_range_deletes: std.atomic.Value(bool),
 
     seq_num: std.atomic.Value(u64),
     file_num: std.atomic.Value(u64),
@@ -552,6 +553,7 @@ pub const LSMTree = struct {
             .levels = @splat(.empty),
             .readers = std.AutoHashMap(u64, *sstable_mod.SSTableReader).init(allocator),
             .block_cache = bc,
+            .has_any_range_deletes = std.atomic.Value(bool).init(false),
             .seq_num = std.atomic.Value(u64).init(0),
             .file_num = std.atomic.Value(u64).init(1),
             .closed = false,
@@ -653,6 +655,8 @@ pub const LSMTree = struct {
             w.close();
             self.wal = null;
         }
+        // Destroy BlockCache before readers so no CachedBlock outlives SSTableReader.point_index.
+        self.block_cache.deinit();
         var rit = self.readers.valueIterator();
         while (rit.next()) |r| r.*.deinit();
         self.readers.deinit();
@@ -667,7 +671,6 @@ pub const LSMTree = struct {
         self.mem_batch_scratch.deinit(self.allocator);
         if (self.imm) |im| im.deinit();
         self.mem.deinit();
-        self.block_cache.deinit();
         self.allocator.free(self.dir_path);
         self.dir.close(self.io);
         self.lock_file.release();
@@ -785,6 +788,7 @@ pub const LSMTree = struct {
                     var fm_copy = try fm.clone(self.allocator);
                     fm_copy.max_seq = reader.meta.max_seq;
                     fm_copy.has_range_deletes = reader.meta.range_deletes.items.len > 0;
+                    if (fm_copy.has_range_deletes) self.has_any_range_deletes.store(true, .release);
                     fm_copy.reader_ptr = reader;
                     try self.levels[lv].append(self.allocator, fm_copy);
                 }
@@ -797,13 +801,15 @@ pub const LSMTree = struct {
                 errdefer reader.deinit();
                 if (reader.meta.max_seq > self.seq_num.load(.monotonic)) self.seq_num.store(reader.meta.max_seq, .release);
                 try self.readers.put(num, reader);
+                const has_rd = reader.meta.range_deletes.items.len > 0;
+                if (has_rd) self.has_any_range_deletes.store(true, .release);
                 try self.levels[0].append(self.allocator, .{
                     .number = num,
                     .file_size = reader.file_size,
                     .smallest = try key_mod.OwnedInternalKey.cloneFrom(self.allocator, reader.meta.first_key.asView()),
                     .largest = try key_mod.OwnedInternalKey.cloneFrom(self.allocator, reader.meta.last_key.asView()),
                     .max_seq = reader.meta.max_seq,
-                    .has_range_deletes = reader.meta.range_deletes.items.len > 0,
+                    .has_range_deletes = has_rd,
                     .reader_ptr = reader,
                 });
             }
@@ -897,6 +903,7 @@ pub const LSMTree = struct {
         self.lockStructuralExclusive();
         defer self.unlockStructuralExclusive();
         for (infos, 0..) |info, i| {
+            if (info.has_range_deletes) self.has_any_range_deletes.store(true, .release);
             try self.readers.put(info.file_num, new_readers[i]);
             try self.levels[dst_level].append(self.allocator, .{
                 .number = info.file_num,
@@ -1055,6 +1062,7 @@ pub const LSMTree = struct {
     }
 
     pub fn deleteRange(self: *LSMTree, start: []const u8, end: []const u8, no_wal: bool) !u64 {
+        self.has_any_range_deletes.store(true, .release);
         return self.writeBatchInternal(&[_]Mutation{.{ .op_type = .range_delete, .key = start, .value = end, .no_wal = no_wal }}, false, null);
     }
 
@@ -1714,6 +1722,7 @@ pub const LSMTree = struct {
             self.lockStructuralExclusive();
             defer self.unlockStructuralExclusive();
             try self.readers.put(sst_num, reader);
+            if (info.has_range_deletes) self.has_any_range_deletes.store(true, .release);
             try self.levels[0].append(self.allocator, .{
                 .number = sst_num,
                 .file_size = info.file_size,
@@ -1914,9 +1923,12 @@ pub const LSMTree = struct {
         const min_k: []const u8 = &keys[0];
         const max_k: []const u8 = &keys[keys.len - 1];
 
-        // Fast multi-level L1..L6 batched 2-stage pipelined path when mem/imm are empty!
-        if (self.mem.count() == 0 and self.imm == null and keys.len <= 512) {
-            // Collect only L0 files that actually overlap [min_k, max_k] (typically 0 or 1 file!)
+        // Fast multi-level L1..L6 16-wide super-chunked pipelined path when mem/imm are empty!
+        // Stage 1a: 16-wide interpolation guess + `@prefetch(point_index[guess])`
+        // Stage 1b: 16-wide exact block + `est_frac` resolution (leaving `point_index[blk_idx]` hot in L1!)
+        // Stage 2:  16-wide lock-free direct-indexed `cached_slot` read (0 AutoHashMap probes!) +
+        //           targeted `d.ptr + est_off` prefetch + interpolated intra-block scan!
+        if (self.mem.count() == 0 and self.imm == null) {
             var l0_ov_idx: [32]usize = undefined;
             var l0_ov_count: usize = 0;
             var l0_too_many = false;
@@ -1935,249 +1947,306 @@ pub const LSMTree = struct {
             if (!l0_too_many) {
                 var active_levels: [options_mod.max_levels]usize = undefined;
                 var active_count: usize = 0;
+                const check_rd = self.has_any_range_deletes.load(.acquire);
                 var has_rd = false;
                 for (1..options_mod.max_levels) |lv| {
                     const files = self.levels[lv].items;
                     if (files.len == 0) continue;
-                    var lv_overlaps = false;
-                    for (files) |*fm| {
-                        if (std.mem.order(u8, max_k, fm.smallest.user_key) == .lt) continue;
-                        if (fm.has_range_deletes) {
-                            has_rd = true;
-                            lv_overlaps = true;
-                            break;
-                        }
-                        if (std.mem.order(u8, min_k, fm.largest.user_key) != .gt) {
-                            lv_overlaps = true;
-                        }
-                    }
-                    if (lv_overlaps) {
+                    if (!check_rd) {
+                        if (std.mem.order(u8, max_k, files[0].smallest.user_key) == .lt) continue;
+                        if (std.mem.order(u8, min_k, files[files.len - 1].largest.user_key) == .gt) continue;
                         active_levels[active_count] = lv;
                         active_count += 1;
+                    } else {
+                        var lv_overlaps = false;
+                        for (files) |*fm| {
+                            if (std.mem.order(u8, max_k, fm.smallest.user_key) == .lt) continue;
+                            if (fm.has_range_deletes) {
+                                has_rd = true;
+                                lv_overlaps = true;
+                                break;
+                            }
+                            if (std.mem.order(u8, min_k, fm.largest.user_key) != .gt) {
+                                lv_overlaps = true;
+                            }
+                        }
+                        if (lv_overlaps) {
+                            active_levels[active_count] = lv;
+                            active_count += 1;
+                        }
                     }
                 }
 
                 if (!has_rd) {
+                    const GuessItem = struct {
+                        reader: *const sstable_mod.SSTableReader,
+                        guess: usize,
+                        key_idx: usize,
+                    };
                     const BlockTarget = struct {
                         reader: *const sstable_mod.SSTableReader,
                         blk_idx: usize,
                         key_idx: usize,
+                        est_frac: u8,
                     };
-                    var stack_targets: [512]BlockTarget = undefined;
-                    var tcount: usize = 0;
-                    var fallback_keys: [512]usize = undefined;
-                    var fcount: usize = 0;
 
-                    // Stage 1: Per-key L0 check + monotonic per-level L1..L6 cursors + pointIndexSeek!
                     var cursors: [options_mod.max_levels]usize = @splat(0);
-                    for (keys, 0..) |*k_arr, ki| {
-                        const uk: []const u8 = k_arr;
-                        var in_l0 = false;
-                        for (l0_ov_idx[0..l0_ov_count]) |l0i| {
-                            const fm0 = &self.levels[0].items[l0i];
-                            if (std.mem.order(u8, uk, fm0.smallest.user_key) == .lt) continue;
-                            if (!fm0.has_range_deletes and std.mem.order(u8, uk, fm0.largest.user_key) == .gt) continue;
-                            in_l0 = true;
-                            break;
-                        }
-                        if (in_l0) {
-                            fallback_keys[fcount] = ki;
-                            fcount += 1;
-                            continue;
-                        }
+                    var allow_lockfree = (reader_slot != null);
+                    var ki_base: usize = 0;
+                    while (ki_base < keys.len) {
+                        const kchunk = @min(@as(usize, 16), keys.len - ki_base);
+                        var guesses: [16]GuessItem = undefined;
+                        var gcount: usize = 0;
+                        var fallback_keys: [16]usize = undefined;
+                        var fcount: usize = 0;
 
-                        var single_reader: ?*const sstable_mod.SSTableReader = null;
-                        var multi_match = false;
-
-                        for (active_levels[0..active_count]) |lv| {
-                            const files = self.levels[lv].items;
-                            var fi = cursors[lv];
-                            if (fi < files.len and std.mem.order(u8, uk, files[fi].largest.user_key) == .gt) {
-                                fi += 1;
-                                if (fi < files.len and std.mem.order(u8, uk, files[fi].largest.user_key) == .gt) {
-                                    var lo: usize = fi;
-                                    var hi: usize = files.len;
-                                    while (lo < hi) {
-                                        const mid = lo + (hi - lo) / 2;
-                                        if (std.mem.order(u8, files[mid].largest.user_key, uk) == .lt) {
-                                            lo = mid + 1;
-                                        } else {
-                                            hi = mid;
-                                        }
-                                    }
-                                    fi = lo;
+                        // Stage 1a: Resolve single SSTable reader + 1-cycle inv_span guess + 16-wide prefetch!
+                        for (0..kchunk) |j| {
+                            const ki = ki_base + j;
+                            const uk: []const u8 = &keys[ki];
+                            if (l0_ov_count > 0) {
+                                var in_l0 = false;
+                                for (l0_ov_idx[0..l0_ov_count]) |l0i| {
+                                    const fm0 = &self.levels[0].items[l0i];
+                                    if (std.mem.order(u8, uk, fm0.smallest.user_key) == .lt) continue;
+                                    if (!fm0.has_range_deletes and std.mem.order(u8, uk, fm0.largest.user_key) == .gt) continue;
+                                    in_l0 = true;
+                                    break;
                                 }
-                                cursors[lv] = fi;
+                                if (in_l0) {
+                                    fallback_keys[fcount] = ki;
+                                    fcount += 1;
+                                    continue;
+                                }
                             }
-                            if (fi >= files.len) continue;
-                            const fm = &files[fi];
-                            if (std.mem.order(u8, uk, fm.smallest.user_key) == .lt) continue;
-                            const r = self.fileReader(fm) orelse continue;
-                            if (single_reader == null) {
-                                single_reader = r;
-                            } else {
-                                multi_match = true;
-                                break;
+
+                            var single_reader: ?*const sstable_mod.SSTableReader = null;
+                            var multi_match = false;
+                            for (active_levels[0..active_count]) |lv| {
+                                const files = self.levels[lv].items;
+                                var fi = cursors[lv];
+                                if (fi < files.len and std.mem.order(u8, uk, files[fi].largest.user_key) == .gt) {
+                                    fi += 1;
+                                    if (fi < files.len and std.mem.order(u8, uk, files[fi].largest.user_key) == .gt) {
+                                        var lo: usize = fi;
+                                        var hi: usize = files.len;
+                                        while (lo < hi) {
+                                            const mid = lo + (hi - lo) / 2;
+                                            if (std.mem.order(u8, files[mid].largest.user_key, uk) == .lt) {
+                                                lo = mid + 1;
+                                            } else {
+                                                hi = mid;
+                                            }
+                                        }
+                                        fi = lo;
+                                    }
+                                    cursors[lv] = fi;
+                                }
+                                if (fi >= files.len) continue;
+                                const fm = &files[fi];
+                                if (std.mem.order(u8, uk, fm.smallest.user_key) == .lt) continue;
+                                const r = self.fileReader(fm) orelse continue;
+                                if (single_reader == null) {
+                                    single_reader = r;
+                                } else {
+                                    multi_match = true;
+                                    break;
+                                }
+                            }
+
+                            if (multi_match) {
+                                fallback_keys[fcount] = ki;
+                                fcount += 1;
+                            } else if (single_reader) |reader| {
+                                if (reader.point_index.len > 0) {
+                                    const guess = reader.pointIndexGuess(uk);
+                                    @prefetch(&reader.point_index[guess], .{ .rw = .read, .locality = 1, .cache = .data });
+                                    guesses[gcount] = .{ .reader = reader, .guess = guess, .key_idx = ki };
+                                    gcount += 1;
+                                }
                             }
                         }
 
-                        if (multi_match) {
-                            fallback_keys[fcount] = ki;
-                            fcount += 1;
-                        } else if (single_reader) |reader| {
-                            const blk_idx = reader.pointIndexSeek(uk);
-                            if (blk_idx < reader.point_index.len) {
-                                stack_targets[tcount] = .{ .reader = reader, .blk_idx = blk_idx, .key_idx = ki };
+                        // Stage 1b: Resolve exact `blk_idx` & `est_frac` from L1-prefetched `point_index[guess]`!
+                        var targets: [16]BlockTarget = undefined;
+                        var tcount: usize = 0;
+                        for (guesses[0..gcount]) |g| {
+                            const uk: []const u8 = &keys[g.key_idx];
+                            const blk_idx = g.reader.pointIndexSeekFromGuess(uk, g.guess);
+                            if (blk_idx < g.reader.point_index.len) {
+                                targets[tcount] = .{
+                                    .reader = g.reader,
+                                    .blk_idx = blk_idx,
+                                    .key_idx = g.key_idx,
+                                    .est_frac = g.reader.estimateBlockFrac(blk_idx, uk),
+                                };
                                 tcount += 1;
                             }
                         }
-                    }
 
-                    // Stage 2: 8-wide pipelined BlockCache lookup with lock-free warm fast path
-                    // (ZERO shard mutex atomics, ZERO *CachedBlock pointer hops, parallel DRAM prefetch across 8 blocks!)
-                    // Falls back seamlessly to shard-locked `visitBatch8` when cache writers/evictions are active.
-                    const targets = stack_targets[0..tcount];
-                    var allow_lockfree = (reader_slot != null);
-                    var base: usize = 0;
-                    while (base < targets.len) {
-                        const chunk = @min(@as(usize, 8), targets.len - base);
-                        var need_miss: [8]bool = @splat(false);
-                        var need_next_blk: [8]bool = @splat(false);
+                        // Stage 2: 16-wide lock-free direct-indexed BlockCache lookup (`cached_slot` is STILL in L1!)
+                        // + targeted intra-block prefetch + interpolated restart search!
+                        if (tcount > 0) {
+                            var need_miss: [16]bool = @splat(false);
+                            var need_next_blk: [16]bool = @splat(false);
 
-                        if (allow_lockfree and self.block_cache.enterLockFreeRead(reader_slot)) {
-                            {
-                                defer self.block_cache.exitLockFreeRead(reader_slot);
-                                var slices: [8]?[]const u8 = @splat(null);
-                                for (0..chunk) |j| {
-                                    const t = targets[base + j];
-                                    const sl = self.block_cache.getLockFreeSlice(
-                                        t.reader.file_num,
-                                        t.reader.point_index[t.blk_idx].offset,
-                                        reader_slot,
-                                    );
-                                    slices[j] = sl;
-                                    if (sl) |d| {
-                                        if (d.len > 0) {
-                                            @prefetch(d.ptr, .{ .rw = .read, .locality = 1, .cache = .data });
-                                            if (d.len > 2048) @prefetch(d.ptr + 2048, .{ .rw = .read, .locality = 1, .cache = .data });
-                                            if (d.len > 64) @prefetch(d.ptr + d.len - 64, .{ .rw = .read, .locality = 1, .cache = .data });
+                            if (allow_lockfree and self.block_cache.enterLockFreeRead(reader_slot)) {
+                                {
+                                    defer self.block_cache.exitLockFreeRead(reader_slot);
+                                    var slices: [16]?[]const u8 = @splat(null);
+                                    var direct_hits: u64 = 0;
+                                    for (0..tcount) |j| {
+                                        const t = targets[j];
+                                        const p_direct = t.reader.point_index[t.blk_idx].cached_slot.load(.acquire);
+                                        var sl = cache_mod.BlockCache.unpackDirectSlice(p_direct);
+                                        if (sl != null) {
+                                            direct_hits += 1;
+                                        } else {
+                                            sl = self.block_cache.getLockFreeSlice(
+                                                t.reader.file_num,
+                                                t.reader.point_index[t.blk_idx].offset,
+                                                reader_slot,
+                                            );
                                         }
-                                    } else {
-                                        need_miss[j] = true;
-                                        allow_lockfree = false;
+                                        slices[j] = sl;
+                                        if (sl) |d| {
+                                            if (d.len > 0) {
+                                                const est_off: usize = (@as(usize, t.est_frac) * d.len) >> 8;
+                                                const clamped_off = @min(est_off, d.len - 1);
+                                                if (d.len > 64) @prefetch(d.ptr + d.len - 64, .{ .rw = .read, .locality = 1, .cache = .data });
+                                                @prefetch(d.ptr + clamped_off, .{ .rw = .read, .locality = 1, .cache = .data });
+                                                if (clamped_off + 64 < d.len) @prefetch(d.ptr + clamped_off + 64, .{ .rw = .read, .locality = 1, .cache = .data });
+                                            }
+                                        } else {
+                                            need_miss[j] = true;
+                                            allow_lockfree = false;
+                                        }
+                                    }
+                                    if (direct_hits > 0) self.block_cache.recordDirectHits(reader_slot, direct_hits);
+
+                                    for (0..tcount) |j| {
+                                        const data = slices[j] orelse continue;
+                                        const t = targets[j];
+                                        const uk: []const u8 = &keys[t.key_idx];
+                                        if (@import("block.zig").findPointInternalKeyWithHint(data, uk, snap, t.est_frac)) |fp| {
+                                            switch (fp) {
+                                                .found => |f| {
+                                                    if (!f.deleted) try onFound(ctx, f.value);
+                                                },
+                                                .passed => {},
+                                                .not_found => need_next_blk[j] = true,
+                                            }
+                                        } else |err| {
+                                            if (err != error.KeyTooLongForFastPath) return err;
+                                            need_next_blk[j] = true;
+                                        }
                                     }
                                 }
-                                for (0..chunk) |j| {
-                                    const data = slices[j] orelse continue;
-                                    const uk: []const u8 = &keys[targets[base + j].key_idx];
-                                    if (@import("block.zig").findPointInternalKey(data, uk, snap)) |fp| {
+                            } else {
+                                var sub_base: usize = 0;
+                                while (sub_base < tcount) {
+                                    const sub_chunk = @min(@as(usize, 8), tcount - sub_base);
+                                    var fnums: [8]u64 = undefined;
+                                    var offs: [8]u64 = undefined;
+                                    for (0..sub_chunk) |j| {
+                                        const t = targets[sub_base + j];
+                                        fnums[j] = t.reader.file_num;
+                                        offs[j] = t.reader.point_index[t.blk_idx].offset;
+                                    }
+
+                                    const BatchState = struct {
+                                        keys: []const [20]u8,
+                                        targets: []const BlockTarget,
+                                        snap: u64,
+                                        user_ctx: @TypeOf(ctx),
+                                        need_miss: []bool,
+                                        need_next_blk: []bool,
+
+                                        fn run(st: *@This(), hits: []const cache_mod.BlockCache.BatchHit) !void {
+                                            for (hits, 0..) |h, j| {
+                                                const data = h.data orelse {
+                                                    st.need_miss[j] = true;
+                                                    continue;
+                                                };
+                                                const t = st.targets[j];
+                                                const uk: []const u8 = &st.keys[t.key_idx];
+                                                if (@import("block.zig").findPointInternalKeyWithHint(data, uk, st.snap, t.est_frac)) |fp| {
+                                                    switch (fp) {
+                                                        .found => |f| {
+                                                            if (!f.deleted) try onFound(st.user_ctx, f.value);
+                                                        },
+                                                        .passed => {},
+                                                        .not_found => st.need_next_blk[j] = true,
+                                                    }
+                                                } else |err| {
+                                                    if (err != error.KeyTooLongForFastPath) return err;
+                                                    st.need_next_blk[j] = true;
+                                                }
+                                            }
+                                        }
+                                    };
+
+                                    var bst = BatchState{
+                                        .keys = keys,
+                                        .targets = targets[sub_base .. sub_base + sub_chunk],
+                                        .snap = snap,
+                                        .user_ctx = ctx,
+                                        .need_miss = need_miss[sub_base .. sub_base + sub_chunk],
+                                        .need_next_blk = need_next_blk[sub_base .. sub_base + sub_chunk],
+                                    };
+                                    try self.block_cache.visitBatch8(fnums[0..sub_chunk], offs[0..sub_chunk], reader_slot, &bst, BatchState.run);
+                                    sub_base += sub_chunk;
+                                }
+                            }
+
+                            // Handle any cache misses or multi-block continuations outside lock-free & shard locks!
+                            for (0..tcount) |j| {
+                                const t = targets[j];
+                                const uk: []const u8 = &keys[t.key_idx];
+                                if (need_miss[j]) {
+                                    var pinned = try t.reader.readDataBlockPinnedAfterMissWithSlot(
+                                        t.reader.point_index[t.blk_idx].handle(),
+                                        self.block_cache,
+                                        &t.reader.point_index[t.blk_idx].cached_slot,
+                                    );
+                                    var next_blk = false;
+                                    if (@import("block.zig").findPointInternalKeyWithHint(pinned.data, uk, snap, t.est_frac)) |fp| {
                                         switch (fp) {
                                             .found => |f| {
                                                 if (!f.deleted) try onFound(ctx, f.value);
                                             },
                                             .passed => {},
-                                            .not_found => need_next_blk[j] = true,
+                                            .not_found => next_blk = true,
                                         }
                                     } else |err| {
+                                        pinned.release();
                                         if (err != error.KeyTooLongForFastPath) return err;
-                                        need_next_blk[j] = true;
+                                        const fb = try t.reader.get(allocator, uk, snap, self.block_cache);
+                                        defer if (fb.value) |v| allocator.free(v);
+                                        if (fb.found and !fb.deleted) if (fb.value) |v| try onFound(ctx, v);
+                                        continue;
                                     }
-                                }
-                            }
-                        } else {
-                            var fnums: [8]u64 = undefined;
-                            var offs: [8]u64 = undefined;
-                            for (0..chunk) |j| {
-                                const t = targets[base + j];
-                                fnums[j] = t.reader.file_num;
-                                offs[j] = t.reader.point_index[t.blk_idx].offset;
-                            }
-
-                            const BatchState = struct {
-                                keys: []const [20]u8,
-                                targets: []const BlockTarget,
-                                snap: u64,
-                                user_ctx: @TypeOf(ctx),
-                                need_miss: *[8]bool,
-                                need_next_blk: *[8]bool,
-
-                                fn run(st: *@This(), hits: []const cache_mod.BlockCache.BatchHit) !void {
-                                    for (hits, 0..) |h, j| {
-                                        const data = h.data orelse {
-                                            st.need_miss[j] = true;
-                                            continue;
-                                        };
-                                        const uk: []const u8 = &st.keys[st.targets[j].key_idx];
-                                        if (@import("block.zig").findPointInternalKey(data, uk, st.snap)) |fp| {
-                                            switch (fp) {
-                                                .found => |f| {
-                                                    if (!f.deleted) try onFound(st.user_ctx, f.value);
-                                                },
-                                                .passed => {},
-                                                .not_found => st.need_next_blk[j] = true,
-                                            }
-                                        } else |err| {
-                                            if (err != error.KeyTooLongForFastPath) return err;
-                                            st.need_next_blk[j] = true;
-                                        }
-                                    }
-                                }
-                            };
-
-                            var bst = BatchState{
-                                .keys = keys,
-                                .targets = targets[base .. base + chunk],
-                                .snap = snap,
-                                .user_ctx = ctx,
-                                .need_miss = &need_miss,
-                                .need_next_blk = &need_next_blk,
-                            };
-                            try self.block_cache.visitBatch8(fnums[0..chunk], offs[0..chunk], reader_slot, &bst, BatchState.run);
-                        }
-
-                        // Handle any cache misses or multi-block continuations outside lock-free & shard locks!
-                        for (0..chunk) |j| {
-                            const t = targets[base + j];
-                            const uk: []const u8 = &keys[t.key_idx];
-                            if (need_miss[j]) {
-                                var pinned = try t.reader.readDataBlockPinnedAfterMiss(t.reader.point_index[t.blk_idx].handle(), self.block_cache);
-                                var next_blk = false;
-                                if (@import("block.zig").findPointInternalKey(pinned.data, uk, snap)) |fp| {
-                                    switch (fp) {
-                                        .found => |f| {
-                                            if (!f.deleted) try onFound(ctx, f.value);
-                                        },
-                                        .passed => {},
-                                        .not_found => next_blk = true,
-                                    }
-                                } else |err| {
                                     pinned.release();
-                                    if (err != error.KeyTooLongForFastPath) return err;
-                                    const fb = try t.reader.get(allocator, uk, snap, self.block_cache);
-                                    defer if (fb.value) |v| allocator.free(v);
-                                    if (fb.found and !fb.deleted) if (fb.value) |v| try onFound(ctx, v);
-                                    continue;
-                                }
-                                pinned.release();
-                                if (next_blk and t.blk_idx + 1 < t.reader.point_index.len and std.mem.order(u8, t.reader.pointIndexKey(t.blk_idx), uk) != .gt) {
-                                    try t.reader.visitBlockAt(allocator, t.blk_idx + 1, uk, snap, self.block_cache, reader_slot, ctx, onFound);
-                                }
-                            } else if (need_next_blk[j]) {
-                                if (t.blk_idx + 1 < t.reader.point_index.len and std.mem.order(u8, t.reader.pointIndexKey(t.blk_idx), uk) != .gt) {
-                                    try t.reader.visitBlockAt(allocator, t.blk_idx + 1, uk, snap, self.block_cache, reader_slot, ctx, onFound);
+                                    if (next_blk and t.blk_idx + 1 < t.reader.point_index.len and std.mem.order(u8, t.reader.pointIndexKey(t.blk_idx), uk) != .gt) {
+                                        try t.reader.visitBlockAt(allocator, t.blk_idx + 1, uk, snap, self.block_cache, reader_slot, ctx, onFound);
+                                    }
+                                } else if (need_next_blk[j]) {
+                                    if (t.blk_idx + 1 < t.reader.point_index.len and std.mem.order(u8, t.reader.pointIndexKey(t.blk_idx), uk) != .gt) {
+                                        try t.reader.visitBlockAt(allocator, t.blk_idx + 1, uk, snap, self.block_cache, reader_slot, ctx, onFound);
+                                    }
                                 }
                             }
                         }
-                        base += chunk;
-                    }
 
-                    // Handle any keys overlapping L0 or multiple levels with exact MVCC precedence
-                    for (fallback_keys[0..fcount]) |ki| {
-                        if (try self.getPinnedLocked(allocator, &keys[ki], snap)) |pin_val| {
-                            var pin = pin_val;
-                            defer pin.release();
-                            try onFound(ctx, pin.value);
+                        // Handle any keys in this chunk overlapping L0 or multiple levels with exact MVCC precedence
+                        for (fallback_keys[0..fcount]) |ki| {
+                            if (try self.getPinnedLocked(allocator, &keys[ki], snap)) |pin_val| {
+                                var pin = pin_val;
+                                defer pin.release();
+                                try onFound(ctx, pin.value);
+                            }
                         }
+                        ki_base += kchunk;
                     }
                     return;
                 }
@@ -2192,6 +2261,229 @@ pub const LSMTree = struct {
                 try onFound(ctx, pin.value);
             }
         }
+    }
+
+    /// Lock-free, zero-refcount, direct-indexed single-key point visitor for 20-byte clustered integer PKs!
+    /// Skips Bloom filter, `AutoHashMap`, shard `RwLock`, and `cb.refcount` on warm cache hits!
+    pub fn visitPoint20BWithSlot(
+        self: *LSMTree,
+        allocator: std.mem.Allocator,
+        user_key: []const u8,
+        snapshot_in: u64,
+        reader_slot: ?usize,
+        ctx: anytype,
+        comptime onFound: fn (@TypeOf(ctx), []const u8) anyerror!void,
+    ) !bool {
+        var used_slot = false;
+        if (reader_slot) |sidx| {
+            self.reader_slots[sidx].active.store(1, .seq_cst);
+            if (self.writer_waiting.load(.seq_cst) == 0) {
+                used_slot = true;
+            } else {
+                self.reader_slots[sidx].active.store(0, .release);
+                self.mu.lockSharedUncancelable(self.io);
+            }
+        } else {
+            self.mu.lockSharedUncancelable(self.io);
+        }
+        defer {
+            if (used_slot) {
+                self.reader_slots[reader_slot.?].active.store(0, .release);
+            } else {
+                self.mu.unlockShared(self.io);
+            }
+        }
+
+        const snap = @min(snapshot_in, self.seq_num.load(.acquire));
+
+        if (self.mem.count() == 0 and self.imm == null and !self.has_any_range_deletes.load(.acquire)) {
+            var in_l0 = false;
+            for (self.levels[0].items) |*fm0| {
+                if (std.mem.order(u8, user_key, fm0.smallest.user_key) == .lt) continue;
+                if (!fm0.has_range_deletes and std.mem.order(u8, user_key, fm0.largest.user_key) == .gt) continue;
+                in_l0 = true;
+                break;
+            }
+            var single_reader: ?*const sstable_mod.SSTableReader = null;
+            var multi_match = in_l0;
+            if (!multi_match) {
+                for (1..options_mod.max_levels) |lv| {
+                    const files = self.levels[lv].items;
+                    if (files.len == 0) continue;
+                    var lo: usize = 0;
+                    var hi: usize = files.len;
+                    while (lo < hi) {
+                        const mid = lo + (hi - lo) / 2;
+                        if (std.mem.order(u8, files[mid].smallest.user_key, user_key) != .gt) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    if (lo == 0) continue;
+                    const fm = &files[lo - 1];
+                    if (std.mem.order(u8, user_key, fm.largest.user_key) == .gt) continue;
+                    const r = self.fileReader(fm) orelse continue;
+                    if (single_reader == null) {
+                        single_reader = r;
+                    } else {
+                        multi_match = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!multi_match) {
+                const reader = single_reader orelse return false;
+                const blk_idx = reader.pointIndexSeek(user_key);
+                if (blk_idx >= reader.point_index.len) return false;
+                const est_frac = reader.estimateBlockFrac(blk_idx, user_key);
+
+                var need_miss = false;
+                var need_next_blk = false;
+                var found_res = false;
+                var tried_lockfree = false;
+
+                if (self.block_cache.enterLockFreeRead(reader_slot)) {
+                    tried_lockfree = true;
+                    defer self.block_cache.exitLockFreeRead(reader_slot);
+                    const p_direct = reader.point_index[blk_idx].cached_slot.load(.acquire);
+                    var sl = cache_mod.BlockCache.unpackDirectSlice(p_direct);
+                    if (sl != null) {
+                        self.block_cache.recordDirectHits(reader_slot, 1);
+                    } else {
+                        sl = self.block_cache.getLockFreeSlice(reader.file_num, reader.point_index[blk_idx].offset, reader_slot);
+                    }
+                    if (sl) |data| {
+                        if (@import("block.zig").findPointInternalKeyWithHint(data, user_key, snap, est_frac)) |fp| {
+                            switch (fp) {
+                                .found => |f| {
+                                    if (!f.deleted) {
+                                        try onFound(ctx, f.value);
+                                        found_res = true;
+                                    }
+                                },
+                                .passed => {},
+                                .not_found => need_next_blk = true,
+                            }
+                        } else |err| {
+                            if (err != error.KeyTooLongForFastPath) return err;
+                            need_next_blk = true;
+                        }
+                    } else {
+                        need_miss = true;
+                    }
+                }
+
+                if (tried_lockfree and !need_miss and !need_next_blk) {
+                    return found_res;
+                }
+
+                if (!tried_lockfree) {
+                    // Writer active (miss-heavy cache): use shard-locked visitBlock first!
+                    const VisitCtx = struct {
+                        uk: []const u8,
+                        snap: u64,
+                        est_frac: u8,
+                        user_ctx: @TypeOf(ctx),
+                        found: bool = false,
+                        next_blk: bool = false,
+                        fn run(st: *@This(), data: []const u8) !void {
+                            if (@import("block.zig").findPointInternalKeyWithHint(data, st.uk, st.snap, st.est_frac)) |fp| {
+                                switch (fp) {
+                                    .found => |f| {
+                                        if (!f.deleted) {
+                                            try onFound(st.user_ctx, f.value);
+                                            st.found = true;
+                                        }
+                                    },
+                                    .passed => {},
+                                    .not_found => st.next_blk = true,
+                                }
+                            } else |err| {
+                                if (err != error.KeyTooLongForFastPath) return err;
+                                st.next_blk = true;
+                            }
+                        }
+                    };
+                    var vctx = VisitCtx{ .uk = user_key, .snap = snap, .est_frac = est_frac, .user_ctx = ctx };
+                    const hit = try self.block_cache.visitBlock(
+                        reader.file_num,
+                        reader.point_index[blk_idx].offset,
+                        reader_slot,
+                        &vctx,
+                        VisitCtx.run,
+                    );
+                    if (hit) {
+                        if (!vctx.next_blk) return vctx.found;
+                        need_next_blk = true;
+                    } else {
+                        need_miss = true;
+                    }
+                }
+
+                if (need_miss) {
+                    // On cold cache miss, check Bloom filter before doing disk pread!
+                    if (!@import("bloom.zig").mayContain(reader.filter, user_key)) return false;
+                    var pinned = try reader.readDataBlockPinnedAfterMissWithSlot(
+                        reader.point_index[blk_idx].handle(),
+                        self.block_cache,
+                        &reader.point_index[blk_idx].cached_slot,
+                    );
+                    var next_blk = false;
+                    if (@import("block.zig").findPointInternalKeyWithHint(pinned.data, user_key, snap, est_frac)) |fp| {
+                        switch (fp) {
+                            .found => |f| {
+                                if (!f.deleted) {
+                                    try onFound(ctx, f.value);
+                                    found_res = true;
+                                }
+                            },
+                            .passed => {},
+                            .not_found => next_blk = true,
+                        }
+                    } else |err| {
+                        pinned.release();
+                        if (err != error.KeyTooLongForFastPath) return err;
+                        const fb = try reader.get(allocator, user_key, snap, self.block_cache);
+                        defer if (fb.value) |v| allocator.free(v);
+                        if (fb.found and !fb.deleted) {
+                            if (fb.value) |v| {
+                                try onFound(ctx, v);
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    pinned.release();
+                    if (!next_blk) return found_res;
+                    need_next_blk = true;
+                }
+
+                if (need_next_blk and blk_idx + 1 < reader.point_index.len and std.mem.order(u8, reader.pointIndexKey(blk_idx), user_key) != .gt) {
+                    const NextCtx = struct {
+                        user_ctx: @TypeOf(ctx),
+                        found: bool = false,
+                        fn onNext(c: *@This(), v: []const u8) !void {
+                            try onFound(c.user_ctx, v);
+                            c.found = true;
+                        }
+                    };
+                    var nctx = NextCtx{ .user_ctx = ctx };
+                    try reader.visitBlockAt(allocator, blk_idx + 1, user_key, snap, self.block_cache, reader_slot, &nctx, NextCtx.onNext);
+                    return nctx.found;
+                }
+                return found_res;
+            }
+        }
+
+        if (try self.getPinnedLocked(allocator, user_key, snap)) |pin_val| {
+            var pin = pin_val;
+            defer pin.release();
+            try onFound(ctx, pin.value);
+            return true;
+        }
+        return false;
     }
 
     /// Zero-copy point lookup returning a `PinnedValue` pointing directly into the BlockCache

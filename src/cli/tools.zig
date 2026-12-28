@@ -120,6 +120,7 @@ pub const SelectBenchConfig = struct {
     seconds: u64 = 0, // if > 0, run timed multi-worker point-read benchmark
     warmup_seconds: u64 = 2,
     keys_per_query: usize = 1,
+    tx_queries: usize = 0, // if > 0, wrap N queries inside explicit BEGIN ... COMMIT transaction
     row_bytes: usize = 256,
     kv_mode: bool = false, // int64:int64 mapping table (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)
     zipf_theta: f64 = 0.0, // 0 = uniform random, >0 (e.g. 0.99) = YCSB Scrambled Zipfian
@@ -169,6 +170,9 @@ pub fn runSelectBench(allocator: std.mem.Allocator, io: Io, args: []const []cons
         } else if (std.mem.eql(u8, args[i], "--keys-per-query") and i + 1 < args.len) {
             i += 1;
             cfg.keys_per_query = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--tx-queries") and i + 1 < args.len) {
+            i += 1;
+            cfg.tx_queries = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--row-bytes") and i + 1 < args.len) {
             i += 1;
             cfg.row_bytes = try std.fmt.parseInt(usize, args[i], 10);
@@ -327,6 +331,7 @@ const PointReadWorkerCtx = struct {
     tid: usize,
     rows: usize,
     keys_per_query: usize,
+    tx_queries: usize,
     kv_mode: bool,
     zipf: ?ScrambledZipfian,
     payload_bytes: usize,
@@ -449,79 +454,97 @@ fn pointReadWorkerFn(ctx: *PointReadWorkerCtx) void {
     var local_q: u64 = 0;
     var local_rows: u64 = 0;
     var sample_ctr: u64 = 0;
+    const explicit_tx = ctx.tx_queries > 0;
+    const n_inner: usize = if (explicit_tx) ctx.tx_queries else 1;
     while (!ctx.stop_flag.load(.acquire)) {
         const measuring = ctx.warmup_done.load(.acquire);
         const take_sample = measuring and ((sample_ctr & 15) == 0) and ctx.lats.items.len < 65536;
         const qt0: i128 = if (take_sample) Io.Clock.awake.now(ctx.io).nanoseconds else 0;
 
-        if (kpq == 1) {
-            const id: i64 = if (ctx.zipf) |*z| z.nextId(rnd) else @intCast(rnd.intRangeAtMost(usize, 1, max_id));
-            const expected_v: i64 = id *% 37 +% 11;
-            const param = [_]Value{.{ .integer = id }};
+        if (explicit_tx) {
+            sess.begin(.{}) catch |e| {
+                ctx.err = e;
+                return;
+            };
+        }
 
-            if (ctx.reuse_results) {
-                const found = stmt.queryRowInto(&param, out_row[0..ncols]) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                if (!found or out_row[0] != .integer or out_row[0].integer != id or out_row[1] != .integer or out_row[1].integer != expected_v or (!ctx.kv_mode and (out_row[2] != .blob or out_row[2].blob.len != ctx.payload_bytes))) {
-                    ctx.err = error.DataMismatch;
-                    return;
-                }
-            } else {
-                var res = stmt.exec(&param) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                defer res.deinit();
-                if (res.rows.items.len != 1) {
-                    ctx.err = error.DataMismatch;
-                    return;
-                }
-                const r = res.rows.items[0];
-                if (r[0] != .integer or r[0].integer != id or r[1] != .integer or r[1].integer != expected_v or (!ctx.kv_mode and (r[2] != .blob or r[2].blob.len != ctx.payload_bytes))) {
-                    ctx.err = error.DataMismatch;
-                    return;
-                }
-            }
-            if (measuring) local_rows += 1;
-        } else {
-            for (0..kpq) |k| {
+        for (0..n_inner) |_| {
+            if (kpq == 1) {
                 const id: i64 = if (ctx.zipf) |*z| z.nextId(rnd) else @intCast(rnd.intRangeAtMost(usize, 1, max_id));
-                params_buf[k] = .{ .integer = id };
-            }
-            if (ctx.reuse_results) {
-                const got_n = stmt.queryRowsInto(params_buf, out_rows_slices) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                if (got_n == 0 or got_n > kpq) {
-                    ctx.err = error.DataMismatch;
-                    return;
+                const expected_v: i64 = id *% 37 +% 11;
+                const param = [_]Value{.{ .integer = id }};
+
+                if (ctx.reuse_results) {
+                    const found = stmt.queryRowInto(&param, out_row[0..ncols]) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    if (!found or out_row[0] != .integer or out_row[0].integer != id or out_row[1] != .integer or out_row[1].integer != expected_v or (!ctx.kv_mode and (out_row[2] != .blob or out_row[2].blob.len != ctx.payload_bytes))) {
+                        ctx.err = error.DataMismatch;
+                        return;
+                    }
+                } else {
+                    var res = stmt.exec(&param) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer res.deinit();
+                    if (res.rows.items.len != 1) {
+                        ctx.err = error.DataMismatch;
+                        return;
+                    }
+                    const r = res.rows.items[0];
+                    if (r[0] != .integer or r[0].integer != id or r[1] != .integer or r[1].integer != expected_v or (!ctx.kv_mode and (r[2] != .blob or r[2].blob.len != ctx.payload_bytes))) {
+                        ctx.err = error.DataMismatch;
+                        return;
+                    }
                 }
-                const r0 = out_rows_slices[0];
-                if (r0[0] != .integer or r0[1] != .integer or r0[1].integer != r0[0].integer *% 37 +% 11 or (!ctx.kv_mode and (r0[2] != .blob or r0[2].blob.len != ctx.payload_bytes))) {
-                    ctx.err = error.DataMismatch;
-                    return;
-                }
-                if (measuring) local_rows += got_n;
+                if (measuring) local_rows += 1;
             } else {
-                var res = stmt.exec(params_buf) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                defer res.deinit();
-                if (res.rows.items.len == 0 or res.rows.items.len > kpq) {
-                    ctx.err = error.DataMismatch;
-                    return;
+                for (0..kpq) |k| {
+                    const id: i64 = if (ctx.zipf) |*z| z.nextId(rnd) else @intCast(rnd.intRangeAtMost(usize, 1, max_id));
+                    params_buf[k] = .{ .integer = id };
                 }
-                const r0 = res.rows.items[0];
-                if (r0[0] != .integer or r0[1] != .integer or r0[1].integer != r0[0].integer *% 37 +% 11 or (!ctx.kv_mode and (r0[2] != .blob or r0[2].blob.len != ctx.payload_bytes))) {
-                    ctx.err = error.DataMismatch;
-                    return;
+                if (ctx.reuse_results) {
+                    const got_n = stmt.queryRowsInto(params_buf, out_rows_slices) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    if (got_n == 0 or got_n > kpq) {
+                        ctx.err = error.DataMismatch;
+                        return;
+                    }
+                    const r0 = out_rows_slices[0];
+                    if (r0[0] != .integer or r0[1] != .integer or r0[1].integer != r0[0].integer *% 37 +% 11 or (!ctx.kv_mode and (r0[2] != .blob or r0[2].blob.len != ctx.payload_bytes))) {
+                        ctx.err = error.DataMismatch;
+                        return;
+                    }
+                    if (measuring) local_rows += got_n;
+                } else {
+                    var res = stmt.exec(params_buf) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer res.deinit();
+                    if (res.rows.items.len == 0 or res.rows.items.len > kpq) {
+                        ctx.err = error.DataMismatch;
+                        return;
+                    }
+                    const r0 = res.rows.items[0];
+                    if (r0[0] != .integer or r0[1] != .integer or r0[1].integer != r0[0].integer *% 37 +% 11 or (!ctx.kv_mode and (r0[2] != .blob or r0[2].blob.len != ctx.payload_bytes))) {
+                        ctx.err = error.DataMismatch;
+                        return;
+                    }
+                    if (measuring) local_rows += res.rows.items.len;
                 }
-                if (measuring) local_rows += res.rows.items.len;
             }
+        }
+
+        if (explicit_tx) {
+            sess.commit(.default) catch |e| {
+                ctx.err = e;
+                return;
+            };
         }
 
         if (measuring) {
@@ -811,6 +834,7 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
             .tid = t,
             .rows = cfg.rows,
             .keys_per_query = cfg.keys_per_query,
+            .tx_queries = cfg.tx_queries,
             .kv_mode = cfg.kv_mode,
             .zipf = zipf_opt,
             .payload_bytes = payload_bytes,
@@ -853,21 +877,40 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
     const qps = @as(f64, @floatFromInt(total_q)) / elapsed_s;
     const rps = @as(f64, @floatFromInt(total_rows)) / elapsed_s;
     if (verbose) {
-        printOut(allocator, "selectbench ({d}t, {d} keys/query, {d:.2}s): {d} queries -> {d:.0} QPS ({d:.0} keys/s) | p50={d:.1}us p95={d:.1}us p99={d:.1}us | cache={d:.1}MB hit={d:.1}% ({d} hits / {d} misses)\n", .{
-            nthreads,
-            @max(1, cfg.keys_per_query),
-            elapsed_s,
-            total_q,
-            qps,
-            rps,
-            pct(all_lats.items, 0.50),
-            pct(all_lats.items, 0.95),
-            pct(all_lats.items, 0.99),
-            cache_used_mb,
-            hit_pct,
-            hits_delta,
-            misses_delta,
-        });
+        if (cfg.tx_queries > 0) {
+            printOut(allocator, "selectbench ({d}t, {d}x{d} keys/tx, {d:.2}s): {d} tx -> {d:.0} tx/s ({d:.0} keys/s) | p50={d:.1}us p95={d:.1}us p99={d:.1}us | cache={d:.1}MB hit={d:.1}% ({d} hits / {d} misses)\n", .{
+                nthreads,
+                cfg.tx_queries,
+                @max(1, cfg.keys_per_query),
+                elapsed_s,
+                total_q,
+                qps,
+                rps,
+                pct(all_lats.items, 0.50),
+                pct(all_lats.items, 0.95),
+                pct(all_lats.items, 0.99),
+                cache_used_mb,
+                hit_pct,
+                hits_delta,
+                misses_delta,
+            });
+        } else {
+            printOut(allocator, "selectbench ({d}t, {d} keys/query, {d:.2}s): {d} queries -> {d:.0} QPS ({d:.0} keys/s) | p50={d:.1}us p95={d:.1}us p99={d:.1}us | cache={d:.1}MB hit={d:.1}% ({d} hits / {d} misses)\n", .{
+                nthreads,
+                @max(1, cfg.keys_per_query),
+                elapsed_s,
+                total_q,
+                qps,
+                rps,
+                pct(all_lats.items, 0.50),
+                pct(all_lats.items, 0.95),
+                pct(all_lats.items, 0.99),
+                cache_used_mb,
+                hit_pct,
+                hits_delta,
+                misses_delta,
+            });
+        }
     }
 }
 

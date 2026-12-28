@@ -16,6 +16,8 @@ pub const CachedBlock = struct {
     refcount: std.atomic.Value(u32),
     access_tick: std.atomic.Value(u64),
     referenced: std.atomic.Value(bool),
+    // Optional back-pointer to SSTableReader's PointIndexEntry.cached_slot (cleared on eviction/evictFile under enterWriter!)
+    direct_slot: ?*std.atomic.Value(u64) = null,
     // Intrusive circular CLOCK list pointers (guarded by shard's exclusive lock)
     clock_prev: ?*CachedBlock = null,
     clock_next: ?*CachedBlock = null,
@@ -305,6 +307,28 @@ pub const BlockCache = struct {
         }
     }
 
+    /// Packs a cached block slice into a single 64-bit word `(len_u16 << 48) | ptr_u48`
+    /// for 0-miss direct-indexed lookup inside `PointIndexEntry`. Returns 0 if un-packable.
+    pub inline fn packDirectSlice(data: []const u8) u64 {
+        const addr: usize = @intFromPtr(data.ptr);
+        if (data.len == 0 or data.len > 0xFFFF or (addr >> 48) != 0) return 0;
+        return (@as(u64, @intCast(data.len)) << 48) | @as(u64, @intCast(addr));
+    }
+
+    pub inline fn unpackDirectSlice(packed_val: u64) ?[]const u8 {
+        if (packed_val == 0) return null;
+        const len: usize = @intCast(packed_val >> 48);
+        const addr: usize = @intCast(packed_val & 0x0000_FFFF_FFFF_FFFF);
+        const ptr: [*]const u8 = @ptrFromInt(addr);
+        return ptr[0..len];
+    }
+
+    pub inline fn recordDirectHits(self: *BlockCache, reader_slot: ?usize, count: u64) void {
+        if (reader_slot) |sidx| {
+            if (sidx < max_hit_slots) self.reader_slots[sidx].hits += count;
+        }
+    }
+
     /// Lock-free inline slice lookup (ONLY valid while caller holds `enterLockFreeRead() == true`!).
     /// Zero shard locks, zero refcount atomics, zero `*CachedBlock` pointer dereference!
     pub inline fn getLockFreeSlice(self: *BlockCache, file_num: u64, offset: u64, reader_slot: ?usize) ?[]const u8 {
@@ -480,6 +504,18 @@ pub const BlockCache = struct {
 
     /// Inserts `data` into the cache and returns a zero-copy `PinnedBlock` for the caller.
     pub fn putAndPin(self: *BlockCache, file_num: u64, offset: u64, data: []const u8) ?PinnedBlock {
+        return self.putAndPinWithSlot(file_num, offset, data, null);
+    }
+
+    /// Inserts `data` into the cache, optionally linking an `SSTableReader` direct-index cache slot
+    /// (populated under `enterWriter()` and atomically cleared on eviction or `evictFile`).
+    pub fn putAndPinWithSlot(
+        self: *BlockCache,
+        file_num: u64,
+        offset: u64,
+        data: []const u8,
+        direct_slot: ?*std.atomic.Value(u64),
+    ) ?PinnedBlock {
         const sidx = shardIdx(file_num, offset);
         const sh = &self.shards[sidx];
         if (data.len > sh.capacity) return null;
@@ -492,6 +528,15 @@ pub const BlockCache = struct {
 
         const key = CacheKey{ .file_num = file_num, .offset = offset };
         if (sh.map.get(key)) |existing| {
+            if (direct_slot) |ds| {
+                if (existing.cb.direct_slot == null) {
+                    const p = packDirectSlice(existing.data);
+                    if (p != 0) {
+                        existing.cb.direct_slot = ds;
+                        ds.store(p, .release);
+                    }
+                }
+            }
             _ = existing.cb.refcount.fetchAdd(1, .monotonic);
             return .{ .data = existing.data, .block = existing.cb, .owned_allocator = null };
         }
@@ -515,6 +560,10 @@ pub const BlockCache = struct {
             sh.clock_hand = victim.clock_next;
             sh.clockUnlink(victim);
             if (sh.map.fetchRemove(victim.key)) |removed| {
+                if (removed.value.cb.direct_slot) |ds| {
+                    ds.store(0, .release);
+                    removed.value.cb.direct_slot = null;
+                }
                 sh.bytes_used -= removed.value.data.len;
                 _ = self.total_bytes.fetchSub(removed.value.data.len, .monotonic);
                 removed.value.cb.releaseLocked(sh);
@@ -544,6 +593,7 @@ pub const BlockCache = struct {
             return null;
         };
         const tk = sh.tick.fetchAdd(1, .monotonic) + 1;
+        const packed_direct: u64 = if (direct_slot != null) packDirectSlice(stored_slice) else 0;
         cb.* = .{
             .key = key,
             .data = stored_slice,
@@ -553,6 +603,7 @@ pub const BlockCache = struct {
             .refcount = std.atomic.Value(u32).init(2), // 1 for map + 1 for returned PinnedBlock
             .access_tick = std.atomic.Value(u64).init(tk),
             .referenced = std.atomic.Value(bool).init(false),
+            .direct_slot = if (packed_direct != 0) direct_slot else null,
         };
 
         sh.map.put(key, .{ .data = stored_slice, .cb = cb }) catch {
@@ -564,6 +615,9 @@ pub const BlockCache = struct {
             self.allocator.destroy(cb);
             return null;
         };
+        if (packed_direct != 0) {
+            direct_slot.?.store(packed_direct, .release);
+        }
         sh.clockInsert(cb);
         sh.bytes_used += stored_slice.len;
         _ = self.total_bytes.fetchAdd(stored_slice.len, .monotonic);
@@ -587,6 +641,10 @@ pub const BlockCache = struct {
             }
             for (to_remove.items) |k| {
                 if (sh.map.fetchRemove(k)) |removed| {
+                    if (removed.value.cb.direct_slot) |ds| {
+                        ds.store(0, .release);
+                        removed.value.cb.direct_slot = null;
+                    }
                     sh.clockUnlink(removed.value.cb);
                     sh.bytes_used -= removed.value.data.len;
                     _ = self.total_bytes.fetchSub(removed.value.data.len, .monotonic);
