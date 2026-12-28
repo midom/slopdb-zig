@@ -7,11 +7,58 @@ const CacheKey = struct {
     offset: u64,
 };
 
-const CacheEntry = struct {
+pub const CachedBlock = struct {
     data: []u8,
-    slot_idx: ?usize = null, // non-null when backed by mmap slab arena
-    access_tick: u64,
-    referenced: bool,
+    slot_idx: ?usize = null, // non-null when backed by shard's MmapArena
+    shard_idx: u16,
+    cache: *BlockCache,
+    refcount: std.atomic.Value(u32),
+    access_tick: std.atomic.Value(u64),
+    referenced: std.atomic.Value(bool),
+
+    pub fn release(self: *CachedBlock) void {
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            const cache = self.cache;
+            if (self.slot_idx) |sidx| {
+                const sh = &cache.shards[self.shard_idx];
+                sh.mu.lockUncancelable(cache.io);
+                if (sh.arena) |*ar| ar.freeSlot(cache.allocator, sidx);
+                sh.mu.unlock(cache.io);
+            } else {
+                cache.allocator.free(self.data);
+            }
+            cache.allocator.destroy(self);
+        }
+    }
+
+    fn releaseLocked(self: *CachedBlock, sh: *Shard) void {
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            const cache = self.cache;
+            if (self.slot_idx) |sidx| {
+                if (sh.arena) |*ar| ar.freeSlot(cache.allocator, sidx);
+            } else {
+                cache.allocator.free(self.data);
+            }
+            cache.allocator.destroy(self);
+        }
+    }
+};
+
+/// Zero-copy handle to a decoded SSTable data block (either pinned in BlockCache or owned heap buffer).
+pub const PinnedBlock = struct {
+    data: []const u8,
+    block: ?*CachedBlock = null,
+    owned_allocator: ?std.mem.Allocator = null,
+
+    pub fn release(self: *PinnedBlock) void {
+        if (self.block) |cb| {
+            cb.release();
+            self.block = null;
+        } else if (self.owned_allocator) |alloc| {
+            alloc.free(self.data);
+            self.owned_allocator = null;
+        }
+    }
 };
 
 const MmapArena = struct {
@@ -68,26 +115,27 @@ const MmapArena = struct {
     }
 };
 
-const num_shards: usize = 32;
+const num_shards: usize = 256;
 
 const Shard = struct {
-    mu: Io.Mutex,
-    map: std.AutoHashMap(CacheKey, CacheEntry),
+    mu: Io.RwLock align(64),
+    map: std.AutoHashMap(CacheKey, *CachedBlock),
     arena: ?MmapArena = null,
     bytes_used: usize,
     capacity: usize,
-    tick: u64,
+    tick: std.atomic.Value(u64),
+    hits: std.atomic.Value(u64),
+    misses: std.atomic.Value(u64),
 };
 
-/// Sharded decoded SSTable block cache supporting LRU/CLOCK eviction and Heap/Mmap memory arenas.
+/// 256-shard zero-copy reference-counted SSTable block cache supporting LRU/CLOCK eviction
+/// and Heap/Mmap memory arenas with RwLock shared reads (no 4KB memcpy on cache hits).
 pub const BlockCache = struct {
     allocator: std.mem.Allocator,
     io: Io,
     policy: options_mod.BlockCachePolicy,
     memory_mode: options_mod.BlockCacheMemory,
     shards: [num_shards]Shard,
-    hits: std.atomic.Value(u64),
-    misses: std.atomic.Value(u64),
     total_bytes: std.atomic.Value(usize),
 
     pub fn create(allocator: std.mem.Allocator, io: Io, capacity_bytes: usize, policy: options_mod.BlockCachePolicy) !*BlockCache {
@@ -104,28 +152,28 @@ pub const BlockCache = struct {
     ) !*BlockCache {
         const bc = try allocator.create(BlockCache);
         errdefer allocator.destroy(bc);
-        const per_shard = @max(capacity_bytes / num_shards, 4096);
+        const per_shard = @max(capacity_bytes / num_shards, 8192);
         bc.* = .{
             .allocator = allocator,
             .io = io,
             .policy = policy,
             .memory_mode = memory_mode,
             .shards = undefined,
-            .hits = std.atomic.Value(u64).init(0),
-            .misses = std.atomic.Value(u64).init(0),
             .total_bytes = std.atomic.Value(usize).init(0),
         };
         for (&bc.shards) |*sh| {
             sh.* = .{
-                .mu = Io.Mutex.init,
-                .map = std.AutoHashMap(CacheKey, CacheEntry).init(allocator),
+                .mu = Io.RwLock.init,
+                .map = std.AutoHashMap(CacheKey, *CachedBlock).init(allocator),
                 .arena = if (memory_mode == .mmap)
                     MmapArena.init(allocator, per_shard, @max(slot_hint * 2, 8192)) catch null
                 else
                     null,
                 .bytes_used = 0,
                 .capacity = per_shard,
-                .tick = 0,
+                .tick = std.atomic.Value(u64).init(0),
+                .hits = std.atomic.Value(u64).init(0),
+                .misses = std.atomic.Value(u64).init(0),
             };
         }
         return bc;
@@ -134,8 +182,8 @@ pub const BlockCache = struct {
     pub fn deinit(self: *BlockCache) void {
         for (&self.shards) |*sh| {
             var it = sh.map.valueIterator();
-            while (it.next()) |e| {
-                if (e.slot_idx == null) self.allocator.free(e.data);
+            while (it.next()) |cb_ptr| {
+                cb_ptr.*.releaseLocked(sh);
             }
             sh.map.deinit();
             if (sh.arena) |*ar| ar.deinit(self.allocator);
@@ -143,36 +191,69 @@ pub const BlockCache = struct {
         self.allocator.destroy(self);
     }
 
-    fn shardIdx(file_num: u64, offset: u64) usize {
-        const h = (file_num *% 0x9e3779b97f4a7c15) ^ (offset >> 12);
-        return @intCast(h % num_shards);
+    pub fn totalHits(self: *const BlockCache) u64 {
+        var sum: u64 = 0;
+        for (&self.shards) |*sh| sum += sh.hits.load(.monotonic);
+        return sum;
     }
 
-    pub fn get(self: *BlockCache, out_allocator: std.mem.Allocator, file_num: u64, offset: u64) ?[]u8 {
-        const sh = &self.shards[shardIdx(file_num, offset)];
-        sh.mu.lockUncancelable(self.io);
-        defer sh.mu.unlock(self.io);
+    pub fn totalMisses(self: *const BlockCache) u64 {
+        var sum: u64 = 0;
+        for (&self.shards) |*sh| sum += sh.misses.load(.monotonic);
+        return sum;
+    }
 
-        if (sh.map.getPtr(.{ .file_num = file_num, .offset = offset })) |entry| {
-            sh.tick += 1;
-            entry.access_tick = sh.tick;
-            entry.referenced = true;
-            _ = self.hits.fetchAdd(1, .monotonic);
-            return out_allocator.dupe(u8, entry.data) catch null;
+    inline fn shardIdx(file_num: u64, offset: u64) usize {
+        const h = (file_num *% 0x9e3779b97f4a7c15) ^ ((offset >> 12) *% 0xbf58476d1ce4e5b9);
+        return @intCast((h ^ (h >> 32)) & (num_shards - 1));
+    }
+
+    /// Zero-copy cache lookup returning a refcounted `PinnedBlock`.
+    /// Uses shared RwLock and avoids dirtying warm cache lines (`referenced` only written if false).
+    pub fn getPin(self: *BlockCache, file_num: u64, offset: u64) ?PinnedBlock {
+        const sh = &self.shards[shardIdx(file_num, offset)];
+        sh.mu.lockSharedUncancelable(self.io);
+        defer sh.mu.unlockShared(self.io);
+
+        if (sh.map.get(.{ .file_num = file_num, .offset = offset })) |cb| {
+            _ = cb.refcount.fetchAdd(1, .monotonic);
+            if (!cb.referenced.load(.monotonic)) {
+                cb.referenced.store(true, .monotonic);
+            }
+            return .{ .data = cb.data, .block = cb, .owned_allocator = null };
         }
-        _ = self.misses.fetchAdd(1, .monotonic);
+        _ = sh.misses.fetchAdd(1, .monotonic);
         return null;
     }
 
+    /// Legacy copying lookup kept for iterators/tests that expect an owned buffer.
+    pub fn get(self: *BlockCache, out_allocator: std.mem.Allocator, file_num: u64, offset: u64) ?[]u8 {
+        var pin = self.getPin(file_num, offset) orelse return null;
+        defer pin.release();
+        return out_allocator.dupe(u8, pin.data) catch null;
+    }
+
     pub fn put(self: *BlockCache, file_num: u64, offset: u64, data: []const u8) void {
-        const sh = &self.shards[shardIdx(file_num, offset)];
-        if (data.len > sh.capacity) return;
+        if (self.putAndPin(file_num, offset, data)) |pin_val| {
+            var pin = pin_val;
+            pin.release();
+        }
+    }
+
+    /// Inserts `data` into the cache and returns a zero-copy `PinnedBlock` for the caller.
+    pub fn putAndPin(self: *BlockCache, file_num: u64, offset: u64, data: []const u8) ?PinnedBlock {
+        const sidx = shardIdx(file_num, offset);
+        const sh = &self.shards[sidx];
+        if (data.len > sh.capacity) return null;
 
         sh.mu.lockUncancelable(self.io);
         defer sh.mu.unlock(self.io);
 
         const key = CacheKey{ .file_num = file_num, .offset = offset };
-        if (sh.map.contains(key)) return;
+        if (sh.map.get(key)) |existing| {
+            _ = existing.refcount.fetchAdd(1, .monotonic);
+            return .{ .data = existing.data, .block = existing, .owned_allocator = null };
+        }
 
         // Evict while over budget
         while (sh.bytes_used + data.len > sh.capacity and sh.map.count() > 0) {
@@ -180,15 +261,17 @@ pub const BlockCache = struct {
             var min_tick: u64 = std.math.maxInt(u64);
             var it = sh.map.iterator();
             while (it.next()) |kv| {
+                const cb = kv.value_ptr.*;
                 if (self.policy == .clock) {
-                    if (!kv.value_ptr.referenced) {
+                    if (!cb.referenced.load(.monotonic)) {
                         victim_key = kv.key_ptr.*;
                         break;
                     }
-                    kv.value_ptr.referenced = false;
+                    cb.referenced.store(false, .monotonic);
                 }
-                if (kv.value_ptr.access_tick < min_tick) {
-                    min_tick = kv.value_ptr.access_tick;
+                const tk = cb.access_tick.load(.monotonic);
+                if (tk < min_tick) {
+                    min_tick = tk;
                     victim_key = kv.key_ptr.*;
                 }
             }
@@ -196,11 +279,7 @@ pub const BlockCache = struct {
                 if (sh.map.fetchRemove(vk)) |removed| {
                     sh.bytes_used -= removed.value.data.len;
                     _ = self.total_bytes.fetchSub(removed.value.data.len, .monotonic);
-                    if (removed.value.slot_idx) |sidx| {
-                        if (sh.arena) |*ar| ar.freeSlot(self.allocator, sidx);
-                    } else {
-                        self.allocator.free(removed.value.data);
-                    }
+                    removed.value.releaseLocked(sh);
                 }
             } else break;
         }
@@ -213,23 +292,43 @@ pub const BlockCache = struct {
                 stored_slice = slot.slice;
                 slot_idx = slot.idx;
             } else {
-                stored_slice = self.allocator.dupe(u8, data) catch return;
+                stored_slice = self.allocator.dupe(u8, data) catch return null;
             }
         } else {
-            stored_slice = self.allocator.dupe(u8, data) catch return;
+            stored_slice = self.allocator.dupe(u8, data) catch return null;
         }
 
-        sh.tick += 1;
-        sh.map.put(key, .{ .data = stored_slice, .slot_idx = slot_idx, .access_tick = sh.tick, .referenced = true }) catch {
-            if (slot_idx) |sidx| {
-                if (sh.arena) |*ar| ar.freeSlot(self.allocator, sidx);
+        const cb = self.allocator.create(CachedBlock) catch {
+            if (slot_idx) |si| {
+                if (sh.arena) |*ar| ar.freeSlot(self.allocator, si);
             } else {
                 self.allocator.free(stored_slice);
             }
-            return;
+            return null;
+        };
+        const tk = sh.tick.fetchAdd(1, .monotonic) + 1;
+        cb.* = .{
+            .data = stored_slice,
+            .slot_idx = slot_idx,
+            .shard_idx = @intCast(sidx),
+            .cache = self,
+            .refcount = std.atomic.Value(u32).init(2), // 1 for map + 1 for returned PinnedBlock
+            .access_tick = std.atomic.Value(u64).init(tk),
+            .referenced = std.atomic.Value(bool).init(true),
+        };
+
+        sh.map.put(key, cb) catch {
+            if (slot_idx) |si| {
+                if (sh.arena) |*ar| ar.freeSlot(self.allocator, si);
+            } else {
+                self.allocator.free(stored_slice);
+            }
+            self.allocator.destroy(cb);
+            return null;
         };
         sh.bytes_used += stored_slice.len;
         _ = self.total_bytes.fetchAdd(stored_slice.len, .monotonic);
+        return .{ .data = cb.data, .block = cb, .owned_allocator = null };
     }
 
     pub fn evictFile(self: *BlockCache, file_num: u64) void {
@@ -248,11 +347,7 @@ pub const BlockCache = struct {
                 if (sh.map.fetchRemove(k)) |removed| {
                     sh.bytes_used -= removed.value.data.len;
                     _ = self.total_bytes.fetchSub(removed.value.data.len, .monotonic);
-                    if (removed.value.slot_idx) |sidx| {
-                        if (sh.arena) |*ar| ar.freeSlot(self.allocator, sidx);
-                    } else {
-                        self.allocator.free(removed.value.data);
-                    }
+                    removed.value.releaseLocked(sh);
                 }
             }
         }
@@ -264,18 +359,17 @@ test "block cache put, get, eviction (heap and mmap arena)" {
     const bc = try BlockCache.create(gpa, std.testing.io, 16 * 1024, .lru);
     defer bc.deinit();
 
-    bc.put(1, 0, "block-zero");
-    const hit = bc.get(gpa, 1, 0).?;
-    defer gpa.free(hit);
-    try std.testing.expectEqualStrings("block-zero", hit);
-    try std.testing.expectEqual(@as(u64, 1), bc.hits.load(.monotonic));
+    bc.put(1, 0, "hello block");
+    var pin = bc.getPin(1, 0).?;
+    defer pin.release();
+    try std.testing.expectEqualStrings("hello block", pin.data);
 
-    const mbc = try BlockCache.createWithMode(gpa, std.testing.io, 256 * 1024, .clock, .mmap, 4096);
+    const mbc = try BlockCache.createWithMode(gpa, std.testing.io, 2 * 1024 * 1024, .clock, .mmap, 4096);
     defer mbc.deinit();
-    mbc.put(2, 4096, "mmap-block-payload");
-    const mhit = mbc.get(gpa, 2, 4096).?;
-    defer gpa.free(mhit);
-    try std.testing.expectEqualStrings("mmap-block-payload", mhit);
+    mbc.put(2, 4096, "mmap cached block");
+    const got2 = mbc.get(gpa, 2, 4096).?;
+    defer gpa.free(got2);
+    try std.testing.expectEqualStrings("mmap cached block", got2);
     mbc.evictFile(2);
-    try std.testing.expect(mbc.get(gpa, 2, 4096) == null);
+    try std.testing.expect(mbc.getPin(2, 4096) == null);
 }

@@ -2397,8 +2397,8 @@ pub const LSMTree = struct {
             .wal_records = self.wal_records.load(.monotonic),
             .wal_syncs = self.wal_syncs.load(.monotonic),
             .block_cache_bytes = self.block_cache.total_bytes.load(.monotonic),
-            .block_cache_hits = self.block_cache.hits.load(.monotonic),
-            .block_cache_misses = self.block_cache.misses.load(.monotonic),
+            .block_cache_hits = self.block_cache.totalHits(),
+            .block_cache_misses = self.block_cache.totalMisses(),
             .snapshot_pins = self.snapshots.count(),
         };
         for (0..options_mod.max_levels) |lv| {

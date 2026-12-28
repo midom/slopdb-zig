@@ -492,6 +492,36 @@ pub const SSTableReader = struct {
         self.allocator.destroy(self);
     }
 
+    /// Zero-copy pinned data block read via BlockCache (avoids copying 4KB blocks on cache hits).
+    pub fn readDataBlockPinned(self: *const SSTableReader, handle: BlockHandle, bcache: ?*cache_mod.BlockCache) !cache_mod.PinnedBlock {
+        if (bcache) |bc| {
+            if (bc.getPin(self.file_num, handle.offset)) |pinned| {
+                return pinned;
+            }
+        }
+        if (handle.size < 5 or handle.offset + handle.size > self.file_size - footer_size) {
+            return error.CorruptBlock;
+        }
+        const disk_buf = try self.allocator.alloc(u8, @intCast(handle.size));
+        defer self.allocator.free(disk_buf);
+        const n = try self.file.readPositionalAll(self.io, disk_buf, handle.offset);
+        if (n != disk_buf.len) return error.CorruptBlock;
+
+        const payload = disk_buf[0 .. disk_buf.len - 5];
+        const stored_crc = std.mem.readInt(u32, disk_buf[disk_buf.len - 5 ..][0..4], .little);
+        const codec = try compression.CodecId.fromByte(disk_buf[disk_buf.len - 1]);
+        if (stored_crc != crc32.checksum(payload)) return error.CorruptBlock;
+
+        const raw = try compression.decompress(self.allocator, codec, payload);
+        if (bcache) |bc| {
+            if (bc.putAndPin(self.file_num, handle.offset, raw)) |pinned| {
+                self.allocator.free(raw);
+                return pinned;
+            }
+        }
+        return .{ .data = raw, .block = null, .owned_allocator = self.allocator };
+    }
+
     /// Reads and decompresses a data block, optionally using a shared BlockCache.
     pub fn readDataBlock(self: *const SSTableReader, handle: BlockHandle, bcache: ?*cache_mod.BlockCache) ![]u8 {
         if (bcache) |bc| {
@@ -572,8 +602,9 @@ pub const SSTableReader = struct {
 
         var blk_idx = lo;
         while (blk_idx < self.point_index.len) : (blk_idx += 1) {
-            const raw = try self.readDataBlock(self.point_index[blk_idx].handle, bcache);
-            defer self.allocator.free(raw);
+            var pinned = try self.readDataBlockPinned(self.point_index[blk_idx].handle, bcache);
+            defer pinned.release();
+            const raw = pinned.data;
 
             // Fast zero-allocation block point search (falls back to BlockIterator only for >504B keys)
             if (block.findPointInternalKey(raw, user_key, snapshot)) |fp| {
