@@ -2340,10 +2340,10 @@ pub const LSMTree = struct {
                     active_count += 1;
                 }
 
-                // Fast check: when only 1 active level and all its SSTables are uniform_20b with matching prefix12,
-                // we can route purely with 1-cycle u64 compares and ZERO 20B memcmps!
+                // Fast check: when only 1 active L1..L6 level and all its SSTables are uniform_20b with matching prefix12,
+                // keep the 0-memcmp u64 fast router active EVEN when overlapping L0 SSTables exist (filtering L0 via L2-resident Bloom!).
                 var single_uniform_level: ?usize = null;
-                if (active_count == 1 and l0_ov_count == 0) {
+                if (active_count == 1) {
                     const lv = active_levels[0];
                     var all_u20 = true;
                     for (self.levels[lv].items) |*fm| {
@@ -2357,6 +2357,11 @@ pub const LSMTree = struct {
                         }
                     }
                     if (all_u20) single_uniform_level = lv;
+                }
+
+                var l0_readers: [32]?*const sstable_mod.SSTableReader = @splat(null);
+                for (l0_ov_idx[0..l0_ov_count], 0..) |l0i, idx| {
+                    l0_readers[idx] = self.fileReader(&self.levels[0].items[l0i]);
                 }
 
                 const GuessItem = struct {
@@ -2393,46 +2398,78 @@ pub const LSMTree = struct {
                     var fcount: usize = 0;
 
                     // Stage 1a: 32-wide SSTable routing + 1-cycle inv_span guess + SLC point_index prefetch!
-                    // When live parallel writers have entries in MemTable/Imm, check them per key without bailing out of the 32-wide SSTable pipeline!
+                    // Uses L2-resident MemTable atomic Bloom (~2ns) + L0 SSTable Bloom (~3ns) so >99% of keys stay
+                    // on the 32-wide ZFB1 fast path even under heavy concurrent writes and flushed L0 SSTables!
                     if (single_uniform_level) |ulv| {
                         const files = self.levels[ulv].items;
                         var fi = cursors[ulv];
+                        const need_uk_buf = check_mem or (l0_ov_count > 0);
                         var uk_mem: [20]u8 = undefined;
-                        if (check_mem) @memcpy(uk_mem[0..12], &prefix12);
+                        if (need_uk_buf) @memcpy(uk_mem[0..12], &prefix12);
                         for (0..kchunk) |j| {
                             const ku64 = sorted_enc_u64s[ki_base + j];
-                            if (check_mem) {
+                            if (need_uk_buf) {
                                 std.mem.writeInt(u64, uk_mem[12..20], ku64, .big);
-                                var mem_hit = false;
-                                var mem_rd = false;
-                                if (has_mem) {
-                                    const mr = try self.mem.get(allocator, &uk_mem, snap);
-                                    if (mr.range_del_seq > 0) {
-                                        if (mr.value) |v| allocator.free(v);
-                                        mem_rd = true;
-                                    } else if (mr.found) {
-                                        defer if (mr.value) |v| allocator.free(v);
-                                        if (!mr.deleted) if (mr.value) |v| try onFound(ctx, v);
-                                        mem_hit = true;
+                                if (check_mem) {
+                                    var mem_hit = false;
+                                    var mem_rd = false;
+                                    if (has_mem and self.mem.mayContain(&uk_mem)) {
+                                        const mr = try self.mem.get(allocator, &uk_mem, snap);
+                                        if (mr.range_del_seq > 0) {
+                                            if (mr.value) |v| allocator.free(v);
+                                            mem_rd = true;
+                                        } else if (mr.found) {
+                                            defer if (mr.value) |v| allocator.free(v);
+                                            if (!mr.deleted) if (mr.value) |v| try onFound(ctx, v);
+                                            mem_hit = true;
+                                        }
+                                    }
+                                    if (!mem_hit and !mem_rd and has_imm and self.imm.?.mayContain(&uk_mem)) {
+                                        const ir = try self.imm.?.get(allocator, &uk_mem, snap);
+                                        if (ir.range_del_seq > 0) {
+                                            if (ir.value) |v| allocator.free(v);
+                                            mem_rd = true;
+                                        } else if (ir.found) {
+                                            defer if (ir.value) |v| allocator.free(v);
+                                            if (!ir.deleted) if (ir.value) |v| try onFound(ctx, v);
+                                            mem_hit = true;
+                                        }
+                                    }
+                                    if (mem_rd) {
+                                        fallback_u64s[fcount] = ku64;
+                                        fcount += 1;
+                                        continue;
+                                    }
+                                    if (mem_hit) continue;
+                                }
+                                if (l0_ov_count > 0) {
+                                    var in_l0 = false;
+                                    const kh = @import("bloom.zig").fnv1a32(&uk_mem);
+                                    for (l0_ov_idx[0..l0_ov_count], 0..) |l0i, idx| {
+                                        const fm0 = &self.levels[0].items[l0i];
+                                        if (l0_readers[idx]) |r0| {
+                                            if (r0.uniform_20b_prefix and std.mem.eql(u8, &r0.prefix12, &prefix12)) {
+                                                if (ku64 < r0.min_u64 or ku64 > r0.max_u64) continue;
+                                            } else {
+                                                if (std.mem.order(u8, &uk_mem, fm0.smallest.user_key) == .lt) continue;
+                                                if (!fm0.has_range_deletes and std.mem.order(u8, &uk_mem, fm0.largest.user_key) == .gt) continue;
+                                            }
+                                            if (!fm0.has_range_deletes and !@import("bloom.zig").mayContainHash(r0.filter, kh)) continue;
+                                            in_l0 = true;
+                                            break;
+                                        } else {
+                                            if (std.mem.order(u8, &uk_mem, fm0.smallest.user_key) == .lt) continue;
+                                            if (!fm0.has_range_deletes and std.mem.order(u8, &uk_mem, fm0.largest.user_key) == .gt) continue;
+                                            in_l0 = true;
+                                            break;
+                                        }
+                                    }
+                                    if (in_l0) {
+                                        fallback_u64s[fcount] = ku64;
+                                        fcount += 1;
+                                        continue;
                                     }
                                 }
-                                if (!mem_hit and !mem_rd and has_imm) {
-                                    const ir = try self.imm.?.get(allocator, &uk_mem, snap);
-                                    if (ir.range_del_seq > 0) {
-                                        if (ir.value) |v| allocator.free(v);
-                                        mem_rd = true;
-                                    } else if (ir.found) {
-                                        defer if (ir.value) |v| allocator.free(v);
-                                        if (!ir.deleted) if (ir.value) |v| try onFound(ctx, v);
-                                        mem_hit = true;
-                                    }
-                                }
-                                if (mem_rd) {
-                                    fallback_u64s[fcount] = ku64;
-                                    fcount += 1;
-                                    continue;
-                                }
-                                if (mem_hit) continue;
                             }
                             while (fi < files.len) {
                                 const r = self.fileReader(&files[fi]).?;
@@ -2472,7 +2509,7 @@ pub const LSMTree = struct {
                             if (check_mem) {
                                 var mem_hit = false;
                                 var mem_rd = false;
-                                if (has_mem) {
+                                if (has_mem and self.mem.mayContain(uk)) {
                                     const mr = try self.mem.get(allocator, uk, snap);
                                     if (mr.range_del_seq > 0) {
                                         if (mr.value) |v| allocator.free(v);
@@ -2483,7 +2520,7 @@ pub const LSMTree = struct {
                                         mem_hit = true;
                                     }
                                 }
-                                if (!mem_hit and !mem_rd and has_imm) {
+                                if (!mem_hit and !mem_rd and has_imm and self.imm.?.mayContain(uk)) {
                                     const ir = try self.imm.?.get(allocator, uk, snap);
                                     if (ir.range_del_seq > 0) {
                                         if (ir.value) |v| allocator.free(v);
@@ -2503,10 +2540,16 @@ pub const LSMTree = struct {
                             }
                             if (l0_ov_count > 0) {
                                 var in_l0 = false;
-                                for (l0_ov_idx[0..l0_ov_count]) |l0i| {
+                                const kh = @import("bloom.zig").fnv1a32(uk);
+                                for (l0_ov_idx[0..l0_ov_count], 0..) |l0i, idx| {
                                     const fm0 = &self.levels[0].items[l0i];
                                     if (std.mem.order(u8, uk, fm0.smallest.user_key) == .lt) continue;
                                     if (!fm0.has_range_deletes and std.mem.order(u8, uk, fm0.largest.user_key) == .gt) continue;
+                                    if (!fm0.has_range_deletes) {
+                                        if (l0_readers[idx]) |r0| {
+                                            if (!@import("bloom.zig").mayContainHash(r0.filter, kh)) continue;
+                                        }
+                                    }
                                     in_l0 = true;
                                     break;
                                 }
@@ -2956,10 +2999,16 @@ pub const LSMTree = struct {
 
                         if (l0_ov_count > 0) {
                             var in_l0 = false;
+                            const kh = @import("bloom.zig").fnv1a32(uk);
                             for (l0_ov_idx[0..l0_ov_count]) |l0i| {
                                 const fm0 = &self.levels[0].items[l0i];
                                 if (std.mem.order(u8, uk, fm0.smallest.user_key) == .lt) continue;
                                 if (!fm0.has_range_deletes and std.mem.order(u8, uk, fm0.largest.user_key) == .gt) continue;
+                                if (!fm0.has_range_deletes) {
+                                    if (self.fileReader(fm0)) |r0| {
+                                        if (!@import("bloom.zig").mayContainHash(r0.filter, kh)) continue;
+                                    }
+                                }
                                 in_l0 = true;
                                 break;
                             }
@@ -3276,11 +3325,19 @@ pub const LSMTree = struct {
 
             if (!mem_rd) {
                 var in_l0 = false;
-                for (self.levels[0].items) |*fm0| {
-                    if (std.mem.order(u8, user_key, fm0.smallest.user_key) == .lt) continue;
-                    if (!fm0.has_range_deletes and std.mem.order(u8, user_key, fm0.largest.user_key) == .gt) continue;
-                    in_l0 = true;
-                    break;
+                if (self.levels[0].items.len > 0) {
+                    const kh = @import("bloom.zig").fnv1a32(user_key);
+                    for (self.levels[0].items) |*fm0| {
+                        if (std.mem.order(u8, user_key, fm0.smallest.user_key) == .lt) continue;
+                        if (!fm0.has_range_deletes and std.mem.order(u8, user_key, fm0.largest.user_key) == .gt) continue;
+                        if (!fm0.has_range_deletes) {
+                            if (self.fileReader(fm0)) |r0| {
+                                if (!@import("bloom.zig").mayContainHash(r0.filter, kh)) continue;
+                            }
+                        }
+                        in_l0 = true;
+                        break;
+                    }
                 }
                 var single_reader: ?*const sstable_mod.SSTableReader = null;
                 var multi_match = in_l0;

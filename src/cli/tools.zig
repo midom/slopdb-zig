@@ -121,6 +121,7 @@ pub const SelectBenchConfig = struct {
     warmup_seconds: u64 = 2,
     keys_per_query: usize = 1,
     tx_queries: usize = 0, // if > 0, wrap N queries inside explicit BEGIN ... COMMIT transaction
+    write_rate: u64 = 0, // if > 0, spawn a background writer doing N random UPDATEs/sec concurrently
     row_bytes: usize = 256,
     kv_mode: bool = false, // int64:int64 mapping table (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)
     zipf_theta: f64 = 0.0, // 0 = uniform random, >0 (e.g. 0.99) = YCSB Scrambled Zipfian
@@ -173,6 +174,9 @@ pub fn runSelectBench(allocator: std.mem.Allocator, io: Io, args: []const []cons
         } else if (std.mem.eql(u8, args[i], "--tx-queries") and i + 1 < args.len) {
             i += 1;
             cfg.tx_queries = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--write-rate") and i + 1 < args.len) {
+            i += 1;
+            cfg.write_rate = try std.fmt.parseInt(u64, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--row-bytes") and i + 1 < args.len) {
             i += 1;
             cfg.row_bytes = try std.fmt.parseInt(usize, args[i], 10);
@@ -854,6 +858,84 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
         handles[t] = try std.Thread.spawn(.{}, pointReadWorkerFn, .{&ctxs[t]});
     }
 
+    const BgWriterCtx = struct {
+        db: *Database,
+        io: Io,
+        rows: usize,
+        kv_mode: bool,
+        zipf: ?ScrambledZipfian,
+        target_rate: u64,
+        warmup_done: *std.atomic.Value(bool),
+        stop_flag: *std.atomic.Value(bool),
+        writes_measured: u64 = 0,
+        writes_total: u64 = 0,
+        err: ?anyerror = null,
+
+        fn run(c: *@This()) void {
+            const sess = c.db.newSession(.native) catch |e| {
+                c.err = e;
+                return;
+            };
+            defer sess.close();
+            const sql: []const u8 = if (c.kv_mode)
+                "UPDATE kv_map SET v = ? WHERE id = ?"
+            else
+                "UPDATE small_rows SET v = ? WHERE id = ?";
+            const stmt = sess.prepare(sql) catch |e| {
+                c.err = e;
+                return;
+            };
+            defer stmt.close();
+
+            var prng = std.Random.DefaultPrng.init(0xdeadbeef_cafebabe);
+            const rnd = prng.random();
+            const max_id: usize = @max(1, c.rows);
+            const start_ns = Io.Clock.awake.now(c.io).nanoseconds;
+            var issued: u64 = 0;
+
+            while (!c.stop_flag.load(.acquire)) {
+                // Smooth token-bucket pacing (batches up to 16 writes per check to avoid sleep jitter)
+                const now_ns = Io.Clock.awake.now(c.io).nanoseconds;
+                const elapsed_ns: u64 = @intCast(@max(0, now_ns - start_ns));
+                const allowed: u64 = @intCast((@as(u128, elapsed_ns) * @as(u128, c.target_rate)) / 1_000_000_000);
+                if (issued >= allowed) {
+                    c.io.sleep(.fromMilliseconds(1), .awake) catch {};
+                    continue;
+                }
+                const burst = @min(@as(u64, 32), allowed - issued);
+                const measuring = c.warmup_done.load(.acquire);
+                for (0..burst) |_| {
+                    if (c.stop_flag.load(.acquire)) break;
+                    const id: i64 = if (c.zipf) |*z| z.nextId(rnd) else @intCast(rnd.intRangeAtMost(usize, 1, max_id));
+                    const v: i64 = id *% 37 +% 11;
+                    var res = stmt.exec(&.{ .{ .integer = v }, .{ .integer = id } }) catch |e| {
+                        c.err = e;
+                        return;
+                    };
+                    res.deinit();
+                    issued += 1;
+                    c.writes_total += 1;
+                    if (measuring) c.writes_measured += 1;
+                }
+            }
+        }
+    };
+
+    var bg_writer_ctx = BgWriterCtx{
+        .db = db,
+        .io = io,
+        .rows = cfg.rows,
+        .kv_mode = cfg.kv_mode,
+        .zipf = zipf_opt,
+        .target_rate = cfg.write_rate,
+        .warmup_done = &warmup_done,
+        .stop_flag = &stop_flag,
+    };
+    var bg_writer_thread: ?std.Thread = null;
+    if (cfg.write_rate > 0) {
+        bg_writer_thread = try std.Thread.spawn(.{}, BgWriterCtx.run, .{&bg_writer_ctx});
+    }
+
     io.sleep(.fromMilliseconds(@intCast(@max(1, cfg.warmup_seconds) * 1000)), .awake) catch {};
     const hits_start = db.lsm.block_cache.totalHits();
     const misses_start = db.lsm.block_cache.totalMisses();
@@ -864,7 +946,9 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
     const t1 = Io.Clock.awake.now(io).nanoseconds;
 
     for (handles) |h| h.join();
+    if (bg_writer_thread) |th| th.join();
     for (ctxs) |c| if (c.err) |e| return e;
+    if (bg_writer_ctx.err) |e| return e;
 
     const hits_delta = db.lsm.block_cache.totalHits() - hits_start;
     const misses_delta = db.lsm.block_cache.totalMisses() - misses_start;
@@ -918,6 +1002,16 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
                 hit_pct,
                 hits_delta,
                 misses_delta,
+            });
+        }
+        if (cfg.write_rate > 0) {
+            const wps = @as(f64, @floatFromInt(bg_writer_ctx.writes_measured)) / elapsed_s;
+            printOut(allocator, "  bg writer: {d:.0} writes/s ({d} measured / {d} total, mem_entries={d}, seq={d})\n", .{
+                wps,
+                bg_writer_ctx.writes_measured,
+                bg_writer_ctx.writes_total,
+                db.lsm.mem.count(),
+                db.lsm.currentSequence(),
             });
         }
     }
