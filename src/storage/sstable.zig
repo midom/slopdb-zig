@@ -575,29 +575,47 @@ pub const SSTableReader = struct {
             const raw = try self.readDataBlock(self.point_index[blk_idx].handle, bcache);
             defer self.allocator.free(raw);
 
-            var bit = try block.BlockIterator.init(allocator, raw, true);
-            defer bit.deinit();
-            if (blk_idx == lo) {
-                try bit.seek(target_enc);
-            } else {
-                try bit.seekToFirst();
-            }
+            // Fast zero-allocation block point search (falls back to BlockIterator only for >504B keys)
+            if (block.findPointInternalKey(raw, user_key, snapshot)) |fp| {
+                switch (fp) {
+                    .found => |f| {
+                        res.found = true;
+                        res.seq = f.seq;
+                        res.deleted = f.deleted;
+                        if (!f.deleted) {
+                            res.value = try allocator.dupe(u8, f.value);
+                        }
+                        return res;
+                    },
+                    .passed => return res,
+                    .not_found => {},
+                }
+            } else |err| {
+                if (err != error.KeyTooLongForFastPath) return err;
+                var bit = try block.BlockIterator.init(allocator, raw, true);
+                defer bit.deinit();
+                if (blk_idx == lo) {
+                    try bit.seek(target_enc);
+                } else {
+                    try bit.seekToFirst();
+                }
 
-            while (bit.isValid()) : (try bit.next()) {
-                const ik = try key_mod.InternalKey.decode(bit.key());
-                const ord = std.mem.order(u8, ik.user_key, user_key);
-                if (ord == .gt) return res;
-                if (ord == .lt) continue;
-                if (ik.op_type == .range_delete) continue;
-                if (ik.seq <= snapshot) {
-                    res.found = true;
-                    res.seq = ik.seq;
-                    if (ik.op_type == .delete) {
-                        res.deleted = true;
-                    } else {
-                        res.value = try allocator.dupe(u8, bit.value());
+                while (bit.isValid()) : (try bit.next()) {
+                    const ik = try key_mod.InternalKey.decode(bit.key());
+                    const ord = std.mem.order(u8, ik.user_key, user_key);
+                    if (ord == .gt) return res;
+                    if (ord == .lt) continue;
+                    if (ik.op_type == .range_delete) continue;
+                    if (ik.seq <= snapshot) {
+                        res.found = true;
+                        res.seq = ik.seq;
+                        if (ik.op_type == .delete) {
+                            res.deleted = true;
+                        } else {
+                            res.value = try allocator.dupe(u8, bit.value());
+                        }
+                        return res;
                     }
-                    return res;
                 }
             }
             // If last_user_key of this block > user_key, no more versions in later blocks

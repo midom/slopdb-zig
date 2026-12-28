@@ -200,6 +200,7 @@ pub const MemTable = struct {
     }
 
     pub fn get(self: *MemTable, allocator: std.mem.Allocator, user_key: []const u8, snapshot: u64) !MemLookupResult {
+        if (self.entry_count.load(.acquire) == 0) return .{};
         self.mu.lockSharedUncancelable(self.io);
         defer self.mu.unlockShared(self.io);
 

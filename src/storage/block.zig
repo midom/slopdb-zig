@@ -318,6 +318,124 @@ pub const BlockIterator = struct {
     }
 };
 
+pub const BlockPointResult = union(enum) {
+    found: struct {
+        seq: u64,
+        deleted: bool,
+        value: []const u8, // zero-copy slice pointing directly into `data`!
+    },
+    passed, // encountered user_key > target; caller can stop scanning subsequent blocks
+    not_found, // key not in this block (may continue in next block if same user_key spans blocks)
+};
+
+inline fn decodeSmallVarint(buf: []const u8) !struct { value: usize, bytes_read: usize } {
+    if (buf.len == 0) return error.CorruptBlock;
+    const b0 = buf[0];
+    if (b0 < 0x80) return .{ .value = b0, .bytes_read = 1 };
+    const d = varint.decode(buf) catch return error.CorruptBlock;
+    return .{ .value = @intCast(d.value), .bytes_read = d.bytes_read };
+}
+
+inline fn peekRestartKey(data: []const u8, limit: usize, offset: usize) ![]const u8 {
+    var pos = offset;
+    const d_shared = try decodeSmallVarint(data[pos..limit]);
+    pos += d_shared.bytes_read;
+    if (d_shared.value != 0) return error.CorruptBlock;
+    const d_unshared = try decodeSmallVarint(data[pos..limit]);
+    pos += d_unshared.bytes_read;
+    const d_vlen = try decodeSmallVarint(data[pos..limit]);
+    pos += d_vlen.bytes_read;
+    const unshared = d_unshared.value;
+    if (pos + unshared > limit) return error.CorruptBlock;
+    return data[pos .. pos + unshared];
+}
+
+/// Zero-allocation point lookup inside a raw SSTable data block for `(user_key, snapshot)`.
+/// Binary-searches restart points and scans forward using a stack key buffer, returning a
+/// zero-copy value slice pointing directly into `data`.
+pub fn findPointInternalKey(data: []const u8, user_key: []const u8, snapshot: u64) !BlockPointResult {
+    if (data.len < 4) return error.CorruptBlock;
+    const num_restarts: usize = std.mem.readInt(u32, data[data.len - 4 ..][0..4], .little);
+    const restarts_bytes = num_restarts * 4;
+    if (restarts_bytes + 4 > data.len) return error.CorruptBlock;
+    const restarts_offset = data.len - 4 - restarts_bytes;
+    if (num_restarts == 0) return .not_found;
+
+    // Build target encoded internal key on stack for restart binary search (falls back if > 248B)
+    var target_stack: [256]u8 = undefined;
+    const use_fast_target = (user_key.len + 8 <= target_stack.len);
+    const target_enc: []const u8 = if (use_fast_target) blk: {
+        @memcpy(target_stack[0..user_key.len], user_key);
+        const tag: u64 = (snapshot << 8) | @as(u64, @intFromEnum(key_mod.OpType.value));
+        std.mem.writeInt(u64, target_stack[user_key.len..][0..8], tag, .little);
+        break :blk target_stack[0 .. user_key.len + 8];
+    } else &.{};
+
+    var lo: usize = 0;
+    if (use_fast_target and num_restarts > 1) {
+        var hi: usize = num_restarts - 1;
+        while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1;
+            const roff: usize = std.mem.readInt(u32, data[restarts_offset + mid * 4 ..][0..4], .little);
+            if (roff > restarts_offset) return error.CorruptBlock;
+            const first_key = try peekRestartKey(data, restarts_offset, roff);
+            if (key_mod.InternalKey.compareEncoded(first_key, target_enc) == .lt) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+
+    // Scan linearly from restart `lo` through end of block (usually <= 16 entries, 0 heap allocs!)
+    var pos: usize = std.mem.readInt(u32, data[restarts_offset + lo * 4 ..][0..4], .little);
+    if (pos > restarts_offset) return error.CorruptBlock;
+
+    var key_buf: [512]u8 = undefined;
+    var key_len: usize = 0;
+
+    while (pos < restarts_offset) {
+        const d_shared = try decodeSmallVarint(data[pos..restarts_offset]);
+        pos += d_shared.bytes_read;
+        const d_unshared = try decodeSmallVarint(data[pos..restarts_offset]);
+        pos += d_unshared.bytes_read;
+        const d_vlen = try decodeSmallVarint(data[pos..restarts_offset]);
+        pos += d_vlen.bytes_read;
+
+        const shared = d_shared.value;
+        const unshared = d_unshared.value;
+        const vlen = d_vlen.value;
+        const new_len = shared + unshared;
+        if (shared > key_len or pos + unshared + vlen > restarts_offset) return error.CorruptBlock;
+        if (new_len > key_buf.len or new_len < 8) return error.KeyTooLongForFastPath;
+
+        if (unshared > 0) @memcpy(key_buf[shared..new_len], data[pos .. pos + unshared]);
+        key_len = new_len;
+        pos += unshared;
+        const val = data[pos .. pos + vlen];
+        pos += vlen;
+
+        const cur_uk = key_buf[0 .. key_len - 8];
+        const ord = std.mem.order(u8, cur_uk, user_key);
+        if (ord == .lt) continue;
+        if (ord == .gt) return .passed;
+
+        // Exact user_key match! Decode 8-byte trailer (seq << 8 | op_type)
+        const trailer = std.mem.readInt(u64, key_buf[key_len - 8 ..][0..8], .little);
+        const op_raw: u8 = @truncate(trailer & 0xff);
+        const seq = trailer >> 8;
+        if (op_raw == @intFromEnum(key_mod.OpType.range_delete)) continue;
+        if (seq <= snapshot) {
+            return .{ .found = .{
+                .seq = seq,
+                .deleted = (op_raw == @intFromEnum(key_mod.OpType.delete)),
+                .value = val,
+            } };
+        }
+    }
+    return .not_found;
+}
+
 test "block builder and forward/reverse/seek iteration" {
     const gpa = std.testing.allocator;
     var builder = BlockBuilder.init(gpa);
