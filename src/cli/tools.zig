@@ -37,7 +37,7 @@ pub const BENCH_USAGE =
     \\Usage: zlopdb bench <subcommand> [options]
     \\
     \\Subcommands:
-    \\  select   [--rows N] [--queries N] [--threads N] [--seconds S] [--reuse-results] [--dir PATH] [--mmap-cache] [--mysql host:port] [--postgres host:port] [--user U]
+    \\  select   [--rows N] [--queries N] [--threads N] [--seconds S] [--cache-bytes N] [--reuse-results] [--dir PATH] [--mmap-cache] [--mysql host:port] [--postgres host:port] [--user U]
     \\  write    [--rows N] [--batch N] [--threads N] [--dir PATH] [--no-wal-fsync] [--mmap-cache]
     \\  tpcc     [--warehouses N] [--txns N] [--dir PATH] [--no-wal-fsync]
     \\  tpch     [--scale F] [--dir PATH] [--query Q1..Q22]
@@ -117,6 +117,7 @@ pub const SelectBenchConfig = struct {
     queries: usize = 1000,
     threads: usize = 1,
     seconds: u64 = 0, // if > 0, run timed multi-worker point-read benchmark (small_rows 256B schema)
+    cache_bytes: ?usize = null,
     reuse_results: bool = false,
     dir: ?[]const u8 = null,
     mmap_cache: bool = false,
@@ -124,6 +125,21 @@ pub const SelectBenchConfig = struct {
     postgres_addr: ?[]const u8 = null,
     user: []const u8 = "slopdb",
 };
+
+fn parseByteSize(s: []const u8) !usize {
+    if (std.ascii.endsWithIgnoreCase(s, "GB")) {
+        return (try std.fmt.parseInt(usize, s[0 .. s.len - 2], 10)) * 1024 * 1024 * 1024;
+    } else if (std.ascii.endsWithIgnoreCase(s, "G")) {
+        return (try std.fmt.parseInt(usize, s[0 .. s.len - 1], 10)) * 1024 * 1024 * 1024;
+    } else if (std.ascii.endsWithIgnoreCase(s, "MB")) {
+        return (try std.fmt.parseInt(usize, s[0 .. s.len - 2], 10)) * 1024 * 1024;
+    } else if (std.ascii.endsWithIgnoreCase(s, "M")) {
+        return (try std.fmt.parseInt(usize, s[0 .. s.len - 1], 10)) * 1024 * 1024;
+    } else if (std.ascii.endsWithIgnoreCase(s, "KB")) {
+        return (try std.fmt.parseInt(usize, s[0 .. s.len - 2], 10)) * 1024;
+    }
+    return try std.fmt.parseInt(usize, s, 10);
+}
 
 pub fn runSelectBench(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
     var cfg = SelectBenchConfig{};
@@ -141,6 +157,9 @@ pub fn runSelectBench(allocator: std.mem.Allocator, io: Io, args: []const []cons
         } else if (std.mem.eql(u8, args[i], "--seconds") and i + 1 < args.len) {
             i += 1;
             cfg.seconds = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--cache-bytes") and i + 1 < args.len) {
+            i += 1;
+            cfg.cache_bytes = try parseByteSize(args[i]);
         } else if (std.mem.eql(u8, args[i], "--reuse-results")) {
             cfg.reuse_results = true;
         } else if (std.mem.eql(u8, args[i], "--dir") and i + 1 < args.len) {
@@ -267,6 +286,7 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
 
     var opts = lsm_mod.Options{ .disable_wal_sync = true };
     if (cfg.mmap_cache) opts.block_cache_memory = .mmap;
+    if (cfg.cache_bytes) |cb| opts.block_cache_size = cb;
 
     const db = try Database.open(allocator, io, dir_path, opts);
     defer db.close() catch {};
@@ -483,6 +503,7 @@ pub fn execSelectBench(allocator: std.mem.Allocator, io: Io, cfg: SelectBenchCon
 
     var opts = lsm_mod.Options{ .disable_wal_sync = true };
     if (cfg.mmap_cache) opts.block_cache_memory = .mmap;
+    if (cfg.cache_bytes) |cb| opts.block_cache_size = cb;
 
     const db = try Database.open(allocator, io, dir_path, opts);
     defer db.close() catch {};
