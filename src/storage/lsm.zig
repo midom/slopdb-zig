@@ -356,9 +356,19 @@ const GroupCommitWaiter = struct {
 pub const SnapshotHandle = struct {
     seq: u64,
     slot: ?usize = null,
+    is_reader_slot: bool = false,
 };
 
 const fast_snap_slots: usize = 64;
+pub const max_reader_slots: usize = 128;
+
+/// Cache-line-isolated per-session reader slot eliminating cross-core atomic cache-line bouncing
+/// for both MVCC snapshot pinning and LSMTree structural read synchronization.
+pub const LsmReaderSlot = struct {
+    claimed: std.atomic.Value(bool) align(64),
+    active: std.atomic.Value(u8),
+    pinned_seq: std.atomic.Value(u64),
+};
 
 pub const LSMTree = struct {
     allocator: std.mem.Allocator,
@@ -370,6 +380,8 @@ pub const LSMTree = struct {
     effective_page_size: usize,
 
     mu: Io.RwLock, // Protects structural state (mem, imm, levels, readers, wal, file_num)
+    writer_waiting: std.atomic.Value(u32), // Non-zero when structural writer is draining reader_slots
+    reader_slots: [max_reader_slots]LsmReaderSlot,
     write_mu: Io.Mutex, // Serializes write batches, WAL appends, and CDC sequence updates
 
     // Group commit write queue (coalesces concurrent writers into one WAL write + one fsync)
@@ -480,6 +492,12 @@ pub const LSMTree = struct {
             .opts = opts,
             .effective_page_size = effective_ps,
             .mu = Io.RwLock.init,
+            .writer_waiting = std.atomic.Value(u32).init(0),
+            .reader_slots = @splat(.{
+                .claimed = std.atomic.Value(bool).init(false),
+                .active = std.atomic.Value(u8).init(0),
+                .pinned_seq = std.atomic.Value(u64).init(std.math.maxInt(u64)),
+            }),
             .write_mu = Io.Mutex.init,
             .gq_mu = Io.Mutex.init,
             .gq_waiters = .empty,
@@ -788,9 +806,60 @@ pub const LSMTree = struct {
         return .{ .seq = s, .slot = null };
     }
 
+    pub fn claimReaderSlot(self: *LSMTree) ?usize {
+        for (&self.reader_slots, 0..) |*s, idx| {
+            if (!s.claimed.load(.monotonic)) {
+                if (s.claimed.cmpxchgStrong(false, true, .acq_rel, .monotonic) == null) {
+                    s.active.store(0, .release);
+                    s.pinned_seq.store(std.math.maxInt(u64), .release);
+                    return idx;
+                }
+            }
+        }
+        return null;
+    }
+
+    pub fn releaseReaderSlot(self: *LSMTree, slot: usize) void {
+        if (slot >= max_reader_slots) return;
+        self.reader_slots[slot].pinned_seq.store(std.math.maxInt(u64), .release);
+        self.reader_slots[slot].active.store(0, .release);
+        self.reader_slots[slot].claimed.store(false, .release);
+    }
+
+    fn lockStructuralExclusive(self: *LSMTree) void {
+        self.mu.lockUncancelable(self.io);
+        _ = self.writer_waiting.fetchAdd(1, .seq_cst);
+        // Drain any in-flight per-slot readers (microsecond point reads)
+        for (&self.reader_slots) |*s| {
+            while (s.active.load(.acquire) != 0) {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    fn unlockStructuralExclusive(self: *LSMTree) void {
+        _ = self.writer_waiting.fetchSub(1, .seq_cst);
+        self.mu.unlock(self.io);
+    }
+
+    /// Zero-contention snapshot acquisition using the session's private cache-line-aligned reader slot.
+    pub fn acquireSlotSnapshot(self: *LSMTree, slot_opt: ?usize) !SnapshotHandle {
+        if (slot_opt) |idx| {
+            const s = &self.reader_slots[idx];
+            const cur = self.seq_num.load(.acquire);
+            s.pinned_seq.store(cur, .release);
+            return .{ .seq = cur, .slot = idx, .is_reader_slot = true };
+        }
+        return self.acquireFastSnapshot();
+    }
+
     pub fn releaseFastSnapshot(self: *LSMTree, h: SnapshotHandle) void {
         if (h.slot) |idx| {
-            self.fast_snaps[idx].store(std.math.maxInt(u64), .release);
+            if (h.is_reader_slot) {
+                self.reader_slots[idx].pinned_seq.store(std.math.maxInt(u64), .release);
+            } else {
+                self.fast_snaps[idx].store(std.math.maxInt(u64), .release);
+            }
         } else {
             self.releaseSnapshot(h.seq);
         }
@@ -823,6 +892,10 @@ pub const LSMTree = struct {
 
     fn oldestSnapshotLocked(self: *LSMTree) u64 {
         var oldest = self.seq_num.load(.acquire);
+        for (&self.reader_slots) |*s| {
+            const v = s.pinned_seq.load(.acquire);
+            if (v < oldest) oldest = v;
+        }
         for (&self.fast_snaps) |*slot| {
             const v = slot.load(.acquire);
             if (v < oldest) oldest = v;
@@ -1223,8 +1296,8 @@ pub const LSMTree = struct {
         }
 
         {
-            self.mu.lockUncancelable(self.io);
-            defer self.mu.unlock(self.io);
+            self.lockStructuralExclusive();
+            defer self.unlockStructuralExclusive();
             self.imm = self.mem;
             self.imm_wal_num = old_wal_num;
             self.mem = new_mem;
@@ -1245,13 +1318,13 @@ pub const LSMTree = struct {
         const entries = try im.snapshotSortedEntries(self.allocator);
         defer memtable_mod.freeEntries(self.allocator, entries);
         if (entries.len == 0) {
-            self.mu.lockUncancelable(self.io);
+            self.lockStructuralExclusive();
             if (self.imm) |imm_ptr| {
                 imm_ptr.deinit();
                 self.imm = null;
             }
             self.imm_wal_num = null;
-            self.mu.unlock(self.io);
+            self.unlockStructuralExclusive();
             return;
         }
 
@@ -1299,8 +1372,8 @@ pub const LSMTree = struct {
 
         var old_wal: ?u64 = null;
         {
-            self.mu.lockUncancelable(self.io);
-            defer self.mu.unlock(self.io);
+            self.lockStructuralExclusive();
+            defer self.unlockStructuralExclusive();
             try self.readers.put(sst_num, reader);
             try self.levels[0].append(self.allocator, .{
                 .number = sst_num,
@@ -1340,8 +1413,29 @@ pub const LSMTree = struct {
     }
 
     pub fn getAt(self: *LSMTree, allocator: std.mem.Allocator, user_key: []const u8, snapshot_in: u64) !?[]u8 {
-        self.mu.lockSharedUncancelable(self.io);
-        defer self.mu.unlockShared(self.io);
+        return self.getAtWithSlot(allocator, user_key, snapshot_in, null);
+    }
+
+    pub fn getAtWithSlot(self: *LSMTree, allocator: std.mem.Allocator, user_key: []const u8, snapshot_in: u64, reader_slot: ?usize) !?[]u8 {
+        var used_slot = false;
+        if (reader_slot) |sidx| {
+            self.reader_slots[sidx].active.store(1, .seq_cst);
+            if (self.writer_waiting.load(.seq_cst) == 0) {
+                used_slot = true;
+            } else {
+                self.reader_slots[sidx].active.store(0, .release);
+                self.mu.lockSharedUncancelable(self.io);
+            }
+        } else {
+            self.mu.lockSharedUncancelable(self.io);
+        }
+        defer {
+            if (used_slot) {
+                self.reader_slots[reader_slot.?].active.store(0, .release);
+            } else {
+                self.mu.unlockShared(self.io);
+            }
+        }
 
         const snap = @min(snapshot_in, self.seq_num.load(.acquire));
         var best_found = false;
@@ -1925,8 +2019,8 @@ pub const LSMTree = struct {
 
         // Install into L0 and persist MANIFEST
         {
-            self.mu.lockUncancelable(self.io);
-            defer self.mu.unlock(self.io);
+            self.lockStructuralExclusive();
+            defer self.unlockStructuralExclusive();
 
             try self.readers.put(sst_num, reader);
             try self.levels[0].append(self.allocator, .{
@@ -2051,8 +2145,8 @@ pub const LSMTree = struct {
 
         // Atomically swap levels and persist MANIFEST
         {
-            self.mu.lockUncancelable(self.io);
-            defer self.mu.unlock(self.io);
+            self.lockStructuralExclusive();
+            defer self.unlockStructuralExclusive();
 
             for (self.levels[src_level].items) |*fm| fm.deinit(self.allocator);
             self.levels[src_level].clearRetainingCapacity();
@@ -2133,8 +2227,8 @@ pub const LSMTree = struct {
         defer self.allocator.free(new_files);
 
         {
-            self.mu.lockUncancelable(self.io);
-            defer self.mu.unlock(self.io);
+            self.lockStructuralExclusive();
+            defer self.unlockStructuralExclusive();
             for (0..options_mod.max_levels) |lv| {
                 for (self.levels[lv].items) |*fm| fm.deinit(self.allocator);
                 self.levels[lv].clearRetainingCapacity();

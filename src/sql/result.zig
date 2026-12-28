@@ -209,12 +209,18 @@ pub const TxOverlay = struct {
 
     /// Point lookup checking private writes first, then falling back to LSM at `snap`.
     pub fn get(self: *const TxOverlay, allocator: std.mem.Allocator, lsm: *lsm_mod.LSMTree, snap: u64, key: []const u8) !?[]u8 {
-        if (self.latest.get(key)) |idx| {
-            const w = self.writes.items[idx];
-            if (w.is_delete) return null;
-            return try allocator.dupe(u8, w.value);
+        return self.getWithSlot(allocator, lsm, snap, key, null);
+    }
+
+    pub fn getWithSlot(self: *const TxOverlay, allocator: std.mem.Allocator, lsm: *lsm_mod.LSMTree, snap: u64, key: []const u8, reader_slot: ?usize) !?[]u8 {
+        if (self.writes.items.len > 0) {
+            if (self.latest.get(key)) |idx| {
+                const w = self.writes.items[idx];
+                if (w.is_delete) return null;
+                return try allocator.dupe(u8, w.value);
+            }
         }
-        return lsm.getAt(allocator, key, snap);
+        return lsm.getAtWithSlot(allocator, key, snap, reader_slot);
     }
 
     /// Scans `[lower, upper)` merging private writes over LSM snapshot `snap`, sorted ascending by key.

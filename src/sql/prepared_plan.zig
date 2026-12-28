@@ -470,6 +470,7 @@ pub fn execPointSelectPlan(
     snap: u64,
     params: []const Value,
     dialect: value_mod.Dialect,
+    reader_slot: ?usize,
 ) !ExecResult {
     var res = ExecResult.init(allocator);
     errdefer res.deinit();
@@ -489,7 +490,7 @@ pub fn execPointSelectPlan(
     defer heap_key.deinit(allocator);
     const key_slice = try encodePointKeyStack(allocator, plan, coerced, &stack_key, &heap_key);
 
-    if (try overlay.get(allocator, lsm, snap, key_slice)) |row_bytes| {
+    if (try overlay.getWithSlot(allocator, lsm, snap, key_slice, reader_slot)) |row_bytes| {
         defer allocator.free(row_bytes);
         const full_row = try value_mod.decodeRow(allocator, row_bytes, plan.num_table_cols);
         defer value_mod.freeRow(allocator, full_row);
@@ -527,6 +528,7 @@ pub fn execPointSelectInto(
     snap: u64,
     params: []const Value,
     dialect: value_mod.Dialect,
+    reader_slot: ?usize,
     out_row: []Value,
 ) !bool {
     if (out_row.len < plan.proj_slots.len) return error.BufferTooSmall;
@@ -542,7 +544,7 @@ pub fn execPointSelectInto(
     defer heap_key.deinit(allocator);
     const key_slice = try encodePointKeyStack(allocator, plan, coerced, &stack_key, &heap_key);
 
-    const row_bytes = (try overlay.get(allocator, lsm, snap, key_slice)) orelse return false;
+    const row_bytes = (try overlay.getWithSlot(allocator, lsm, snap, key_slice, reader_slot)) orelse return false;
     defer allocator.free(row_bytes);
 
     const full_row = try value_mod.decodeRow(allocator, row_bytes, plan.num_table_cols);

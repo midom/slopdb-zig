@@ -44,12 +44,18 @@ pub const Savepoint = struct {
     catalog_dirty_before: bool = false,
 };
 
+const CatalogReaderSlot = struct {
+    active: std.atomic.Value(u8) align(64),
+};
+
 pub const Database = struct {
     allocator: std.mem.Allocator,
     io: Io,
     lsm: *lsm_mod.LSMTree,
     opts: lsm_mod.Options,
     catalog_mu: Io.RwLock,
+    catalog_writer_waiting: std.atomic.Value(u32),
+    catalog_readers: [lsm_mod.max_reader_slots]CatalogReaderSlot,
     catalog: Catalog,
     lock_mgr: locking.LockManager,
     activity: activity_mod.ActivityRegistry,
@@ -74,6 +80,8 @@ pub const Database = struct {
             .lsm = lsm,
             .opts = opts,
             .catalog_mu = Io.RwLock.init,
+            .catalog_writer_waiting = std.atomic.Value(u32).init(0),
+            .catalog_readers = @splat(.{ .active = std.atomic.Value(u8).init(0) }),
             .catalog = cat,
             .lock_mgr = locking.LockManager.init(allocator, io, opts.deadlock_detection, opts.lock_timeout_ns),
             .activity = activity_mod.ActivityRegistry.init(allocator, io),
@@ -100,9 +108,44 @@ pub const Database = struct {
         self.replication = hook;
     }
 
-    pub fn reloadCatalogFromLSM(self: *Database) !void {
+    fn lockCatalogExclusive(self: *Database) void {
         self.catalog_mu.lockUncancelable(self.io);
-        defer self.catalog_mu.unlock(self.io);
+        _ = self.catalog_writer_waiting.fetchAdd(1, .seq_cst);
+        for (&self.catalog_readers) |*s| {
+            while (s.active.load(.acquire) != 0) {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    fn unlockCatalogExclusive(self: *Database) void {
+        _ = self.catalog_writer_waiting.fetchSub(1, .seq_cst);
+        self.catalog_mu.unlock(self.io);
+    }
+
+    fn enterCatalogRead(self: *Database, slot_opt: ?usize) bool {
+        if (slot_opt) |sidx| {
+            self.catalog_readers[sidx].active.store(1, .seq_cst);
+            if (self.catalog_writer_waiting.load(.seq_cst) == 0) {
+                return true;
+            }
+            self.catalog_readers[sidx].active.store(0, .release);
+        }
+        self.catalog_mu.lockSharedUncancelable(self.io);
+        return false;
+    }
+
+    fn exitCatalogRead(self: *Database, slot_opt: ?usize, used_slot: bool) void {
+        if (used_slot) {
+            self.catalog_readers[slot_opt.?].active.store(0, .release);
+        } else {
+            self.catalog_mu.unlockShared(self.io);
+        }
+    }
+
+    pub fn reloadCatalogFromLSM(self: *Database) !void {
+        self.lockCatalogExclusive();
+        defer self.unlockCatalogExclusive();
         self.catalog.deinit();
         self.catalog = try Catalog.init(self.allocator);
         try self.catalog.loadFromLSM(self.lsm, self.lsm.currentSequence());
@@ -111,11 +154,13 @@ pub const Database = struct {
     pub fn newSession(self: *Database, dialect: Dialect) !*Session {
         const sid = self.activity.reserveBackendId();
         const act_rec = try self.activity.register(sid, "slopdb", "main");
+        const rslot = self.lsm.claimReaderSlot();
         const sess = try self.allocator.create(Session);
         sess.* = .{
             .allocator = self.allocator,
             .db = self,
             .session_id = sid,
+            .reader_slot = rslot,
             .activity_rec = act_rec,
             .dialect = dialect,
             .mysql_quoting = self.opts.mysql_quoting or dialect == .mysql,
@@ -179,8 +224,8 @@ pub const Database = struct {
         var s1: u64 = 0;
 
         {
-            self.catalog_mu.lockUncancelable(self.io);
-            defer self.catalog_mu.unlock(self.io);
+            self.lockCatalogExclusive();
+            defer self.unlockCatalogExclusive();
 
             if (self.catalog.indexes.contains(idx_canon)) {
                 if (stmt.if_not_exists) return;
@@ -237,14 +282,14 @@ pub const Database = struct {
             const pfx = idx_copy.indexPrefix();
             const end_pfx = idx_copy.indexRangeEnd();
             _ = self.lsm.deleteRange(&pfx, &end_pfx, idx_copy.temporary) catch {};
-            self.catalog_mu.lockUncancelable(self.io);
+            self.lockCatalogExclusive();
             if (self.catalog.indexes.fetchRemove(idx_canon)) |rem| {
                 alloc.free(rem.key);
                 var iv = rem.value;
                 iv.deinit(alloc);
                 self.catalog.version +%= 1;
             }
-            self.catalog_mu.unlock(self.io);
+            self.unlockCatalogExclusive();
         }
 
         // Phase 2 (UNLOCKED): Snapshot backfill from S1
@@ -276,8 +321,8 @@ pub const Database = struct {
         }
 
         // Phase 3 (brief exclusive catalog lock): Catch up rows modified since S1 & publish `.ready`!
-        self.catalog_mu.lockUncancelable(self.io);
-        defer self.catalog_mu.unlock(self.io);
+        self.lockCatalogExclusive();
+        defer self.unlockCatalogExclusive();
 
         const cur_seq = self.lsm.currentSequence();
         if (cur_seq > s1) {
@@ -433,6 +478,7 @@ pub const Session = struct {
     allocator: std.mem.Allocator,
     db: *Database,
     session_id: u64,
+    reader_slot: ?usize,
     activity_rec: *activity_mod.ActivityRecord,
     dialect: Dialect,
     mysql_quoting: bool,
@@ -469,6 +515,7 @@ pub const Session = struct {
 
     pub fn close(self: *Session) void {
         if (self.in_tx) self.rollback();
+        if (self.reader_slot) |s| self.db.lsm.releaseReaderSlot(s);
         self.db.activity.unregister(self.session_id);
         self.overlay.deinit();
         self.locks.deinit();
@@ -786,13 +833,14 @@ pub const Session = struct {
 
         const is_ddl = isDdlStmt(parsed.stmt);
         var catalog_locked = true;
+        var cat_used_slot = false;
         if (is_ddl) {
-            self.db.catalog_mu.lockUncancelable(self.db.io);
+            self.db.lockCatalogExclusive();
         } else {
-            self.db.catalog_mu.lockSharedUncancelable(self.db.io);
+            cat_used_slot = self.db.enterCatalogRead(self.reader_slot);
         }
         defer if (catalog_locked) {
-            if (is_ddl) self.db.catalog_mu.unlock(self.db.io) else self.db.catalog_mu.unlockShared(self.db.io);
+            if (is_ddl) self.db.unlockCatalogExclusive() else self.db.exitCatalogRead(self.reader_slot, cat_used_slot);
         };
 
         // Fast compiled prepared plan path (for repeated parameterized PK SELECT / INSERT / DELETE!)
@@ -810,6 +858,7 @@ pub const Session = struct {
                             snap,
                             params,
                             self.dialect,
+                            self.reader_slot,
                         );
                     },
                     .insert_plan => |*ip| {
@@ -926,7 +975,7 @@ pub const Session = struct {
                 // apply can reload catalog on this thread without self-deadlocking.
                 if (catalog_locked) {
                     catalog_locked = false;
-                    if (is_ddl) self.db.catalog_mu.unlock(self.db.io) else self.db.catalog_mu.unlockShared(self.db.io);
+                    if (is_ddl) self.db.unlockCatalogExclusive() else self.db.exitCatalogRead(self.reader_slot, cat_used_slot);
                 }
                 if (self.db.replication) |rep| {
                     const pos = try rep.propose_wal(rep.ctx, muts.items, true);
@@ -1251,16 +1300,16 @@ pub const PreparedStmt = struct {
                 }
                 break :blk sess.consistent_snapshot.?;
             } else blk: {
-                const fh = try sess.db.lsm.acquireFastSnapshot();
+                const fh = try sess.db.lsm.acquireSlotSnapshot(sess.reader_slot);
                 fast_snap = fh;
                 break :blk fh.seq;
             };
             defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
 
-            sess.db.catalog_mu.lockSharedUncancelable(sess.db.io);
+            const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
             self.ensurePlanLocked();
             if (self.plan == .point_select) {
-                defer sess.db.catalog_mu.unlockShared(sess.db.io);
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
                 return prepared_plan.execPointSelectPlan(
                     self.allocator,
                     &self.plan.point_select,
@@ -1269,9 +1318,10 @@ pub const PreparedStmt = struct {
                     snap,
                     params,
                     sess.dialect,
+                    sess.reader_slot,
                 );
             }
-            sess.db.catalog_mu.unlockShared(sess.db.io);
+            sess.db.exitCatalogRead(sess.reader_slot, used_slot);
         }
         return sess.execParsed(&self.parsed, params);
     }
@@ -1288,16 +1338,16 @@ pub const PreparedStmt = struct {
                 }
                 break :blk sess.consistent_snapshot.?;
             } else blk: {
-                const fh = try sess.db.lsm.acquireFastSnapshot();
+                const fh = try sess.db.lsm.acquireSlotSnapshot(sess.reader_slot);
                 fast_snap = fh;
                 break :blk fh.seq;
             };
             defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
 
-            sess.db.catalog_mu.lockSharedUncancelable(sess.db.io);
+            const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
             self.ensurePlanLocked();
             if (self.plan == .point_select) {
-                defer sess.db.catalog_mu.unlockShared(sess.db.io);
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
                 return prepared_plan.execPointSelectInto(
                     self.allocator,
                     &self.plan.point_select,
@@ -1306,10 +1356,11 @@ pub const PreparedStmt = struct {
                     snap,
                     params,
                     sess.dialect,
+                    sess.reader_slot,
                     out_row,
                 );
             }
-            sess.db.catalog_mu.unlockShared(sess.db.io);
+            sess.db.exitCatalogRead(sess.reader_slot, used_slot);
         }
 
         // General fallback for non-point queries
