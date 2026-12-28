@@ -160,6 +160,15 @@ pub const MemLookupResult = struct {
     range_del_seq: u64 = 0,
 };
 
+pub const MemZeroCopyResult = struct {
+    found: bool = false,
+    deleted: bool = false,
+    seq: u64 = 0,
+    value: ?[]const u8 = null, // zero-copy into ChunkedArena when owned == false
+    owned: bool = false,
+    range_del_seq: u64 = 0,
+};
+
 pub const MemExistsResult = struct {
     found: bool = false,
     deleted: bool = false,
@@ -771,6 +780,106 @@ pub const MemTable = struct {
                 res.found = true;
                 res.seq = n.seq();
                 res.deleted = (n.opType() == .delete);
+                return res;
+            }
+        }
+        return res;
+    }
+
+    /// Monotonic SkipList read finger reused across sorted batch keys (avoids restarting from
+    /// `self.head` at `cur_height` on every key!). Safe under concurrent lock-free writes because
+    /// nodes live in an append-only `ChunkedArena` and `prev[lvl]` is strictly `< next_key`.
+    pub const ReadFinger = struct {
+        prev: [max_height]*SkipNode,
+        valid: bool = false,
+
+        pub inline fn init(mem: *const MemTable) ReadFinger {
+            return .{ .prev = @splat(mem.head), .valid = false };
+        }
+    };
+
+    /// 100% LOCK-FREE, ZERO-COPY point lookup using a monotonic `ReadFinger` across sorted ascending keys!
+    /// Caller holds `LSMTree` reader slot (pinning `MemTable`'s `ChunkedArena`), avoiding both SkipList
+    /// head restarts AND per-hit `allocator.dupe`/`free`.
+    pub fn getZeroCopyWithFinger(
+        self: *MemTable,
+        allocator: std.mem.Allocator,
+        user_key: []const u8,
+        snapshot: u64,
+        finger: ?*ReadFinger,
+    ) !MemZeroCopyResult {
+        if (self.entry_count.load(.acquire) == 0) return .{};
+
+        var res = MemZeroCopyResult{
+            .range_del_seq = self.maxRangeDeleteSeq(user_key, snapshot),
+        };
+
+        if (self.is_hash) {
+            const r = try self.get(allocator, user_key, snapshot);
+            return .{
+                .found = r.found,
+                .deleted = r.deleted,
+                .seq = r.seq,
+                .value = r.value,
+                .owned = (r.value != null),
+                .range_del_seq = r.range_del_seq,
+            };
+        }
+
+        if (!self.mayContain(user_key)) return res;
+
+        if (self.tail_node.load(.acquire)) |tail0| {
+            if (tail0 != self.head and std.mem.order(u8, user_key, tail0.userKey()) == .gt) {
+                return res;
+            }
+        }
+
+        const target = key_mod.InternalKey{ .user_key = user_key, .seq = snapshot, .op_type = .value };
+        const cur_h = self.cur_height.load(.acquire);
+        var x: *SkipNode = self.head;
+        var start_lvl: usize = cur_h;
+
+        if (finger) |f| {
+            if (f.valid and (f.prev[0] == self.head or std.mem.order(u8, f.prev[0].userKey(), user_key) == .lt)) {
+                // Climb only as high as needed until nextAt(lvl) >= user_key!
+                var climb: usize = 0;
+                while (climb + 1 < cur_h) {
+                    const nxt = f.prev[climb].nextAt(climb);
+                    if (nxt == null or std.mem.order(u8, nxt.?.userKey(), user_key) != .lt) break;
+                    climb += 1;
+                }
+                x = f.prev[climb];
+                start_lvl = climb + 1;
+            }
+        }
+
+        var lvl: usize = start_lvl;
+        while (lvl > 0) {
+            lvl -= 1;
+            while (x.nextAt(lvl)) |nxt| {
+                if (key_mod.InternalKey.compare(nxt.internalKey(), target) == .lt) {
+                    x = nxt;
+                } else break;
+            }
+            if (finger) |f| f.prev[lvl] = x;
+        }
+        if (finger) |f| f.valid = true;
+
+        var cur = x.nextAt(0);
+        while (cur) |n| : (cur = n.nextAt(0)) {
+            const ord = std.mem.order(u8, n.userKey(), user_key);
+            if (ord == .gt) break;
+            if (ord == .lt) continue;
+            if (n.opType() == .range_delete) continue;
+            if (n.seq() <= snapshot) {
+                res.found = true;
+                res.seq = n.seq();
+                if (n.opType() == .delete) {
+                    res.deleted = true;
+                } else {
+                    res.value = n.valueSlice();
+                    res.owned = false;
+                }
                 return res;
             }
         }

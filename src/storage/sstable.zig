@@ -829,6 +829,16 @@ pub const SSTableReader = struct {
         return self.readDataBlockPinnedAfterMiss(handle, bcache);
     }
 
+    pub fn readDataBlockPinnedWithSlot(self: *const SSTableReader, blk_idx: usize, bcache: ?*cache_mod.BlockCache) !cache_mod.PinnedBlock {
+        const handle = self.point_index_cold[blk_idx].handle();
+        if (bcache) |bc| {
+            if (bc.getPin(self.file_num, handle.offset)) |pinned| {
+                return pinned;
+            }
+        }
+        return self.readDataBlockPinnedAfterMissWithSlot(handle, bcache, &self.point_index[blk_idx].cached_slot);
+    }
+
     /// Reads and decompresses a data block, optionally using a shared BlockCache.
     pub fn readDataBlock(self: *const SSTableReader, handle: BlockHandle, bcache: ?*cache_mod.BlockCache) ![]u8 {
         if (bcache) |bc| {
@@ -900,7 +910,7 @@ pub const SSTableReader = struct {
 
         var blk_idx = lo;
         while (blk_idx < self.point_index.len) : (blk_idx += 1) {
-            var pinned = try self.readDataBlockPinned(self.point_index_cold[blk_idx].handle(), bcache);
+            var pinned = try self.readDataBlockPinnedWithSlot(blk_idx, bcache);
             if (block.findPointInternalKey(pinned.data, user_key, snapshot)) |fp| {
                 pinned.release();
                 switch (fp) {
@@ -1045,7 +1055,7 @@ pub const SSTableReader = struct {
 
         var blk_idx = lo;
         while (blk_idx < self.point_index.len) : (blk_idx += 1) {
-            var pinned = try self.readDataBlockPinned(self.point_index_cold[blk_idx].handle(), bcache);
+            var pinned = try self.readDataBlockPinnedWithSlot(blk_idx, bcache);
             if (block.findPointInternalKey(pinned.data, user_key, snapshot)) |fp| {
                 switch (fp) {
                     .found => |f| {
@@ -1127,7 +1137,7 @@ pub const SSTableReader = struct {
 
         var blk_idx = lo;
         while (blk_idx < self.point_index.len) : (blk_idx += 1) {
-            var pinned = try self.readDataBlockPinned(self.point_index_cold[blk_idx].handle(), bcache);
+            var pinned = try self.readDataBlockPinnedWithSlot(blk_idx, bcache);
             defer pinned.release();
             const raw = pinned.data;
 

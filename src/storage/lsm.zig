@@ -2263,6 +2263,62 @@ pub const LSMTree = struct {
         }
     }
 
+    const LockFreeSstOutcome = enum { found, deleted, not_in_sst, need_fallback };
+
+    inline fn tryVisitSingleSstLockFree(
+        self: *LSMTree,
+        r: *const sstable_mod.SSTableReader,
+        user_key: []const u8,
+        key_u64: u64,
+        is_u20: bool,
+        snap: u64,
+        reader_slot: ?usize,
+        ctx: anytype,
+        comptime onFound: fn (@TypeOf(ctx), []const u8) anyerror!void,
+    ) !LockFreeSstOutcome {
+        const blk_idx = if (is_u20)
+            r.pointIndexSeekU64FromGuess(key_u64, r.pointIndexGuessU64(key_u64))
+        else
+            r.pointIndexSeek(user_key);
+        if (blk_idx >= r.point_index.len) return .not_in_sst;
+        const est_frac = if (is_u20) r.estimateBlockFracU64(blk_idx, key_u64) else r.estimateBlockFrac(blk_idx, user_key);
+
+        if (!self.block_cache.enterLockFreeRead(reader_slot)) return .need_fallback;
+        defer self.block_cache.exitLockFreeRead(reader_slot);
+
+        const p_direct = r.point_index[blk_idx].cached_slot.load(.acquire);
+        switch (cache_mod.BlockCache.unpackDirectSlot(p_direct)) {
+            .zfb => |z| {
+                self.block_cache.recordDirectHits(reader_slot, 1);
+                if (!is_u20) return .need_fallback;
+                const est_idx = @min(z.count - 1, (@as(usize, est_frac) * z.count) >> 8);
+                const val_opt = if (snap >= r.meta.max_seq)
+                    @import("block.zig").lookupZfbDirect(z.entries_ptr, z.count, z.vlen, key_u64, est_idx)
+                else
+                    @import("block.zig").lookupZfbWithSnap(z.entries_ptr, z.count, z.vlen, key_u64, est_idx, snap);
+                if (val_opt) |val| {
+                    try onFound(ctx, val);
+                    return .found;
+                }
+                return .not_in_sst;
+            },
+            .raw => |data| {
+                self.block_cache.recordDirectHits(reader_slot, 1);
+                if (@import("block.zig").findPointInternalKeyWithHint(data, user_key, snap, est_frac)) |fp| {
+                    return switch (fp) {
+                        .found => |f| if (f.deleted) .deleted else blk: {
+                            try onFound(ctx, f.value);
+                            break :blk .found;
+                        },
+                        .passed => .not_in_sst,
+                        .not_found => .need_fallback,
+                    };
+                } else |_| return .need_fallback;
+            },
+            .empty => return .need_fallback,
+        }
+    }
+
     /// Ultra-hot 32-wide pipelined batched visitor for sorted, deduplicated 64-bit integer PKs
     /// (`prefix12 ++ big_endian(enc_u64)`):
     /// - 0-memcmp `u64` SSTable routing + 1-cycle `inv_span` interpolation + 32-wide SLC `point_index` prefetch
@@ -2387,6 +2443,8 @@ pub const LSMTree = struct {
                 };
 
                 var cursors: [options_mod.max_levels]usize = @splat(0);
+                var mem_finger = memtable_mod.MemTable.ReadFinger.init(self.mem);
+                var imm_finger = if (self.imm) |im| memtable_mod.MemTable.ReadFinger.init(im) else memtable_mod.MemTable.ReadFinger.init(self.mem);
                 var allow_lockfree = (reader_slot != null);
                 var ki_base: usize = 0;
 
@@ -2398,8 +2456,8 @@ pub const LSMTree = struct {
                     var fcount: usize = 0;
 
                     // Stage 1a: 32-wide SSTable routing + 1-cycle inv_span guess + SLC point_index prefetch!
-                    // Uses L2-resident MemTable atomic Bloom (~2ns) + L0 SSTable Bloom (~3ns) so >99% of keys stay
-                    // on the 32-wide ZFB1 fast path even under heavy concurrent writes and flushed L0 SSTables!
+                    // Uses L2-resident MemTable atomic Bloom (~2ns) + zero-copy monotonic SkipList ReadFinger +
+                    // inline lock-free L0 Bloom & DirectSlot lookup!
                     if (single_uniform_level) |ulv| {
                         const files = self.levels[ulv].items;
                         var fi = cursors[ulv];
@@ -2414,23 +2472,23 @@ pub const LSMTree = struct {
                                     var mem_hit = false;
                                     var mem_rd = false;
                                     if (has_mem and self.mem.mayContain(&uk_mem)) {
-                                        const mr = try self.mem.get(allocator, &uk_mem, snap);
+                                        const mr = try self.mem.getZeroCopyWithFinger(allocator, &uk_mem, snap, &mem_finger);
                                         if (mr.range_del_seq > 0) {
-                                            if (mr.value) |v| allocator.free(v);
+                                            if (mr.owned) if (mr.value) |v| allocator.free(v);
                                             mem_rd = true;
                                         } else if (mr.found) {
-                                            defer if (mr.value) |v| allocator.free(v);
+                                            defer if (mr.owned) if (mr.value) |v| allocator.free(v);
                                             if (!mr.deleted) if (mr.value) |v| try onFound(ctx, v);
                                             mem_hit = true;
                                         }
                                     }
                                     if (!mem_hit and !mem_rd and has_imm and self.imm.?.mayContain(&uk_mem)) {
-                                        const ir = try self.imm.?.get(allocator, &uk_mem, snap);
+                                        const ir = try self.imm.?.getZeroCopyWithFinger(allocator, &uk_mem, snap, &imm_finger);
                                         if (ir.range_del_seq > 0) {
-                                            if (ir.value) |v| allocator.free(v);
+                                            if (ir.owned) if (ir.value) |v| allocator.free(v);
                                             mem_rd = true;
                                         } else if (ir.found) {
-                                            defer if (ir.value) |v| allocator.free(v);
+                                            defer if (ir.owned) if (ir.value) |v| allocator.free(v);
                                             if (!ir.deleted) if (ir.value) |v| try onFound(ctx, v);
                                             mem_hit = true;
                                         }
@@ -2443,7 +2501,8 @@ pub const LSMTree = struct {
                                     if (mem_hit) continue;
                                 }
                                 if (l0_ov_count > 0) {
-                                    var in_l0 = false;
+                                    var matched_l0: ?*const sstable_mod.SSTableReader = null;
+                                    var multi_l0 = false;
                                     const kh = @import("bloom.zig").fnv1a32(&uk_mem);
                                     for (l0_ov_idx[0..l0_ov_count], 0..) |l0i, idx| {
                                         const fm0 = &self.levels[0].items[l0i];
@@ -2455,19 +2514,33 @@ pub const LSMTree = struct {
                                                 if (!fm0.has_range_deletes and std.mem.order(u8, &uk_mem, fm0.largest.user_key) == .gt) continue;
                                             }
                                             if (!fm0.has_range_deletes and !@import("bloom.zig").mayContainHash(r0.filter, kh)) continue;
-                                            in_l0 = true;
-                                            break;
+                                            if (fm0.has_range_deletes or matched_l0 != null) {
+                                                multi_l0 = true;
+                                                break;
+                                            }
+                                            matched_l0 = r0;
                                         } else {
                                             if (std.mem.order(u8, &uk_mem, fm0.smallest.user_key) == .lt) continue;
                                             if (!fm0.has_range_deletes and std.mem.order(u8, &uk_mem, fm0.largest.user_key) == .gt) continue;
-                                            in_l0 = true;
+                                            multi_l0 = true;
                                             break;
                                         }
                                     }
-                                    if (in_l0) {
+                                    if (multi_l0) {
                                         fallback_u64s[fcount] = ku64;
                                         fcount += 1;
                                         continue;
+                                    } else if (matched_l0) |r0| {
+                                        const is_u20 = r0.uniform_20b_prefix and std.mem.eql(u8, &r0.prefix12, &prefix12);
+                                        switch (try self.tryVisitSingleSstLockFree(r0, &uk_mem, ku64, is_u20, snap, reader_slot, ctx, onFound)) {
+                                            .found, .deleted => continue,
+                                            .not_in_sst => {}, // L0 Bloom false positive -> continue straight to L1!
+                                            .need_fallback => {
+                                                fallback_u64s[fcount] = ku64;
+                                                fcount += 1;
+                                                continue;
+                                            },
+                                        }
                                     }
                                 }
                             }
@@ -2510,23 +2583,23 @@ pub const LSMTree = struct {
                                 var mem_hit = false;
                                 var mem_rd = false;
                                 if (has_mem and self.mem.mayContain(uk)) {
-                                    const mr = try self.mem.get(allocator, uk, snap);
+                                    const mr = try self.mem.getZeroCopyWithFinger(allocator, uk, snap, &mem_finger);
                                     if (mr.range_del_seq > 0) {
-                                        if (mr.value) |v| allocator.free(v);
+                                        if (mr.owned) if (mr.value) |v| allocator.free(v);
                                         mem_rd = true;
                                     } else if (mr.found) {
-                                        defer if (mr.value) |v| allocator.free(v);
+                                        defer if (mr.owned) if (mr.value) |v| allocator.free(v);
                                         if (!mr.deleted) if (mr.value) |v| try onFound(ctx, v);
                                         mem_hit = true;
                                     }
                                 }
                                 if (!mem_hit and !mem_rd and has_imm and self.imm.?.mayContain(uk)) {
-                                    const ir = try self.imm.?.get(allocator, uk, snap);
+                                    const ir = try self.imm.?.getZeroCopyWithFinger(allocator, uk, snap, &imm_finger);
                                     if (ir.range_del_seq > 0) {
-                                        if (ir.value) |v| allocator.free(v);
+                                        if (ir.owned) if (ir.value) |v| allocator.free(v);
                                         mem_rd = true;
                                     } else if (ir.found) {
-                                        defer if (ir.value) |v| allocator.free(v);
+                                        defer if (ir.owned) if (ir.value) |v| allocator.free(v);
                                         if (!ir.deleted) if (ir.value) |v| try onFound(ctx, v);
                                         mem_hit = true;
                                     }
@@ -2951,6 +3024,8 @@ pub const LSMTree = struct {
                 };
 
                 var cursors: [options_mod.max_levels]usize = @splat(0);
+                var mem_finger = memtable_mod.MemTable.ReadFinger.init(self.mem);
+                var imm_finger = if (self.imm) |im| memtable_mod.MemTable.ReadFinger.init(im) else memtable_mod.MemTable.ReadFinger.init(self.mem);
                 var allow_lockfree = (reader_slot != null);
                 var ki_base: usize = 0;
 
@@ -2967,24 +3042,24 @@ pub const LSMTree = struct {
                         if (check_mem) {
                             var mem_hit = false;
                             var mem_rd = false;
-                            if (has_mem) {
-                                const mr = try self.mem.get(allocator, uk, snap);
+                            if (has_mem and self.mem.mayContain(uk)) {
+                                const mr = try self.mem.getZeroCopyWithFinger(allocator, uk, snap, &mem_finger);
                                 if (mr.range_del_seq > 0) {
-                                    if (mr.value) |v| allocator.free(v);
+                                    if (mr.owned) if (mr.value) |v| allocator.free(v);
                                     mem_rd = true;
                                 } else if (mr.found) {
-                                    defer if (mr.value) |v| allocator.free(v);
+                                    defer if (mr.owned) if (mr.value) |v| allocator.free(v);
                                     if (!mr.deleted) if (mr.value) |v| try onFound(ctx, v);
                                     mem_hit = true;
                                 }
                             }
-                            if (!mem_hit and !mem_rd and has_imm) {
-                                const ir = try self.imm.?.get(allocator, uk, snap);
+                            if (!mem_hit and !mem_rd and has_imm and self.imm.?.mayContain(uk)) {
+                                const ir = try self.imm.?.getZeroCopyWithFinger(allocator, uk, snap, &imm_finger);
                                 if (ir.range_del_seq > 0) {
-                                    if (ir.value) |v| allocator.free(v);
+                                    if (ir.owned) if (ir.value) |v| allocator.free(v);
                                     mem_rd = true;
                                 } else if (ir.found) {
-                                    defer if (ir.value) |v| allocator.free(v);
+                                    defer if (ir.owned) if (ir.value) |v| allocator.free(v);
                                     if (!ir.deleted) if (ir.value) |v| try onFound(ctx, v);
                                     mem_hit = true;
                                 }
@@ -3288,15 +3363,15 @@ pub const LSMTree = struct {
         const snap = @min(snapshot_in, self.seq_num.load(.acquire));
 
         if (!self.has_any_range_deletes.load(.acquire)) {
-            // Check live MemTable / Imm first without bailing out of the lock-free SSTable path!
+            // Check live MemTable / Imm zero-copy first without bailing out of the lock-free SSTable path!
             var mem_rd = false;
-            if (self.mem.count() > 0) {
-                const mr = try self.mem.get(allocator, user_key, snap);
+            if (self.mem.count() > 0 and self.mem.mayContain(user_key)) {
+                const mr = try self.mem.getZeroCopyWithFinger(allocator, user_key, snap, null);
                 if (mr.range_del_seq > 0) {
-                    if (mr.value) |v| allocator.free(v);
+                    if (mr.owned) if (mr.value) |v| allocator.free(v);
                     mem_rd = true;
                 } else if (mr.found) {
-                    defer if (mr.value) |v| allocator.free(v);
+                    defer if (mr.owned) if (mr.value) |v| allocator.free(v);
                     if (!mr.deleted) {
                         if (mr.value) |v| {
                             try onFound(ctx, v);
@@ -3307,19 +3382,21 @@ pub const LSMTree = struct {
                 }
             }
             if (!mem_rd) if (self.imm) |im| {
-                const ir = try im.get(allocator, user_key, snap);
-                if (ir.range_del_seq > 0) {
-                    if (ir.value) |v| allocator.free(v);
-                    mem_rd = true;
-                } else if (ir.found) {
-                    defer if (ir.value) |v| allocator.free(v);
-                    if (!ir.deleted) {
-                        if (ir.value) |v| {
-                            try onFound(ctx, v);
-                            return true;
+                if (im.mayContain(user_key)) {
+                    const ir = try im.getZeroCopyWithFinger(allocator, user_key, snap, null);
+                    if (ir.range_del_seq > 0) {
+                        if (ir.owned) if (ir.value) |v| allocator.free(v);
+                        mem_rd = true;
+                    } else if (ir.found) {
+                        defer if (ir.owned) if (ir.value) |v| allocator.free(v);
+                        if (!ir.deleted) {
+                            if (ir.value) |v| {
+                                try onFound(ctx, v);
+                                return true;
+                            }
                         }
+                        return false;
                     }
-                    return false;
                 }
             };
 
