@@ -26,8 +26,67 @@ pub const LockWaitInfo = struct {
     }
 };
 
+/// Inline single-owner fast path avoids allocating an AutoHashMap for 99.99% of row locks!
 const LockEntry = struct {
-    owners: std.AutoHashMap(u64, LockMode),
+    single_sid: u64 = 0, // non-zero when held by exactly 1 owner (inline, 0 heap allocs)
+    single_mode: LockMode = .shared,
+    multi_owners: ?std.AutoHashMap(u64, LockMode) = null,
+
+    fn deinit(self: *LockEntry) void {
+        if (self.multi_owners) |*m| {
+            m.deinit();
+            self.multi_owners = null;
+        }
+    }
+
+    fn count(self: *const LockEntry) usize {
+        if (self.multi_owners) |m| return m.count();
+        return if (self.single_sid != 0) 1 else 0;
+    }
+
+    fn get(self: *const LockEntry, sid: u64) ?LockMode {
+        if (self.multi_owners) |m| return m.get(sid);
+        if (self.single_sid == sid and sid != 0) return self.single_mode;
+        return null;
+    }
+
+    fn hasExclusive(self: *const LockEntry) bool {
+        if (self.multi_owners) |m| {
+            var it = m.valueIterator();
+            while (it.next()) |om| if (om.* == .exclusive) return true;
+            return false;
+        }
+        return self.single_sid != 0 and self.single_mode == .exclusive;
+    }
+
+    fn put(self: *LockEntry, allocator: std.mem.Allocator, sid: u64, mode: LockMode) !void {
+        if (self.multi_owners) |*m| {
+            try m.put(sid, mode);
+            return;
+        }
+        if (self.single_sid == 0 or self.single_sid == sid) {
+            self.single_sid = sid;
+            self.single_mode = mode;
+            return;
+        }
+        var m = std.AutoHashMap(u64, LockMode).init(allocator);
+        errdefer m.deinit();
+        try m.put(self.single_sid, self.single_mode);
+        try m.put(sid, mode);
+        self.single_sid = 0;
+        self.multi_owners = m;
+    }
+
+    fn remove(self: *LockEntry, sid: u64) bool {
+        if (self.multi_owners) |*m| {
+            return m.remove(sid);
+        }
+        if (self.single_sid == sid and sid != 0) {
+            self.single_sid = 0;
+            return true;
+        }
+        return false;
+    }
 };
 
 const WaitEntry = struct {
@@ -46,20 +105,22 @@ pub const LockJournalEntry = struct {
 
 pub const OwnerLocks = struct {
     allocator: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
     session_id: u64,
     journal: std.ArrayList(LockJournalEntry),
 
     pub fn init(allocator: std.mem.Allocator, session_id: u64) OwnerLocks {
         return .{
             .allocator = allocator,
+            .arena = std.heap.ArenaAllocator.init(allocator),
             .session_id = session_id,
             .journal = .empty,
         };
     }
 
     pub fn deinit(self: *OwnerLocks) void {
-        for (self.journal.items) |e| self.allocator.free(e.resource);
         self.journal.deinit(self.allocator);
+        self.arena.deinit();
     }
 
     pub fn mark(self: *const OwnerLocks) usize {
@@ -88,7 +149,7 @@ const LockStripe = struct {
         var it = self.locks.iterator();
         while (it.next()) |kv| {
             allocator.free(kv.key_ptr.*);
-            kv.value_ptr.owners.deinit();
+            kv.value_ptr.deinit();
         }
         self.locks.deinit();
         for (self.waiters.items) |*w| {
@@ -172,11 +233,17 @@ pub const LockManager = struct {
 
             var blockers: std.ArrayList(u64) = .empty;
             if (stripe.locks.getPtr(resource)) |entry| {
-                var oit = entry.owners.iterator();
-                while (oit.next()) |okv| {
-                    if (okv.key_ptr.* == owner.session_id) continue;
-                    if (mode == .exclusive or okv.value_ptr.* == .exclusive) {
-                        blockers.append(self.allocator, okv.key_ptr.*) catch {};
+                if (entry.multi_owners) |m| {
+                    var oit = m.iterator();
+                    while (oit.next()) |okv| {
+                        if (okv.key_ptr.* == owner.session_id) continue;
+                        if (mode == .exclusive or okv.value_ptr.* == .exclusive) {
+                            blockers.append(self.allocator, okv.key_ptr.*) catch {};
+                        }
+                    }
+                } else if (entry.single_sid != 0 and entry.single_sid != owner.session_id) {
+                    if (mode == .exclusive or entry.single_mode == .exclusive) {
+                        blockers.append(self.allocator, entry.single_sid) catch {};
                     }
                 }
             }
@@ -219,14 +286,14 @@ pub const LockManager = struct {
     fn tryGrantLocked(self: *LockManager, stripe: *LockStripe, sidx: u8, owner: *OwnerLocks, resource: []const u8, mode: LockMode) LockError!bool {
         const is_cat = std.mem.eql(u8, resource, "catalog");
         if (stripe.locks.getPtr(resource)) |entry| {
-            const existing = entry.owners.get(owner.session_id);
+            const existing = entry.get(owner.session_id);
             if (existing) |cur| {
                 if (cur == .exclusive or mode == .shared) return true;
-                if (entry.owners.count() == 1) {
-                    try entry.owners.put(owner.session_id, .exclusive);
+                if (entry.count() == 1) {
+                    try entry.put(self.allocator, owner.session_id, .exclusive);
                     if (is_cat) _ = self.catalog_exclusive_count.fetchAdd(1, .acq_rel);
                     try owner.journal.append(owner.allocator, .{
-                        .resource = try owner.allocator.dupe(u8, resource),
+                        .resource = try owner.arena.allocator().dupe(u8, resource),
                         .prev_mode = .shared,
                         .stripe_idx = sidx,
                     });
@@ -235,18 +302,15 @@ pub const LockManager = struct {
                 return false;
             }
             if (mode == .exclusive) {
-                if (entry.owners.count() > 0) return false;
+                if (entry.count() > 0) return false;
             } else {
-                var oit = entry.owners.valueIterator();
-                while (oit.next()) |om| {
-                    if (om.* == .exclusive) return false;
-                }
+                if (entry.hasExclusive()) return false;
             }
-            try entry.owners.put(owner.session_id, mode);
+            try entry.put(self.allocator, owner.session_id, mode);
             _ = self.active_locks.fetchAdd(1, .acq_rel);
             if (is_cat and mode == .exclusive) _ = self.catalog_exclusive_count.fetchAdd(1, .acq_rel);
             try owner.journal.append(owner.allocator, .{
-                .resource = try owner.allocator.dupe(u8, resource),
+                .resource = try owner.arena.allocator().dupe(u8, resource),
                 .prev_mode = null,
                 .stripe_idx = sidx,
             });
@@ -255,14 +319,15 @@ pub const LockManager = struct {
 
         const key_dup = try self.allocator.dupe(u8, resource);
         errdefer self.allocator.free(key_dup);
-        var owners_map = std.AutoHashMap(u64, LockMode).init(self.allocator);
-        errdefer owners_map.deinit();
-        try owners_map.put(owner.session_id, mode);
-        try stripe.locks.put(key_dup, .{ .owners = owners_map });
+        try stripe.locks.put(key_dup, .{
+            .single_sid = owner.session_id,
+            .single_mode = mode,
+            .multi_owners = null,
+        });
         _ = self.active_locks.fetchAdd(1, .acq_rel);
         if (is_cat and mode == .exclusive) _ = self.catalog_exclusive_count.fetchAdd(1, .acq_rel);
         try owner.journal.append(owner.allocator, .{
-            .resource = try owner.allocator.dupe(u8, resource),
+            .resource = try owner.arena.allocator().dupe(u8, resource),
             .prev_mode = null,
             .stripe_idx = sidx,
         });
@@ -322,24 +387,24 @@ pub const LockManager = struct {
             stripe.mu.lockUncancelable(self.io);
             const is_cat = std.mem.eql(u8, entry.resource, "catalog");
             if (stripe.locks.getPtr(entry.resource)) |le| {
-                const was_excl = if (le.owners.get(owner.session_id)) |m| m == .exclusive else false;
+                const was_excl = if (le.get(owner.session_id)) |m| m == .exclusive else false;
                 if (entry.prev_mode) |pm| {
-                    le.owners.put(owner.session_id, pm) catch {};
+                    le.put(self.allocator, owner.session_id, pm) catch {};
                     if (is_cat and was_excl and pm != .exclusive) {
                         _ = self.catalog_exclusive_count.fetchSub(1, .acq_rel);
                     }
                 } else {
-                    if (le.owners.remove(owner.session_id)) {
+                    if (le.remove(owner.session_id)) {
                         _ = self.active_locks.fetchSub(1, .acq_rel);
                     }
                     if (is_cat and was_excl) {
                         _ = self.catalog_exclusive_count.fetchSub(1, .acq_rel);
                     }
-                    if (le.owners.count() == 0) {
+                    if (le.count() == 0) {
                         if (stripe.locks.fetchRemove(entry.resource)) |rem| {
                             self.allocator.free(rem.key);
                             var v = rem.value;
-                            v.owners.deinit();
+                            v.deinit();
                         }
                     }
                 }
@@ -348,9 +413,11 @@ pub const LockManager = struct {
                 stripe.cond.broadcast(self.io);
             }
             stripe.mu.unlock(self.io);
-            owner.allocator.free(entry.resource);
         }
         owner.journal.items.len = mark;
+        if (mark == 0) {
+            _ = owner.arena.reset(.retain_capacity);
+        }
     }
 
     pub fn releaseAll(self: *LockManager, owner: *OwnerLocks) void {

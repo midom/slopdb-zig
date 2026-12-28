@@ -69,8 +69,8 @@ pub fn build(allocator: std.mem.Allocator, keys: []const []const u8, bits_per_ke
     return out;
 }
 
-/// Tests whether `key` may be in the filter (zero false negatives).
-pub fn mayContain(filter: []const u8, key: []const u8) bool {
+/// Tests whether `key` may be in the filter using a precomputed FNV-1a 32-bit hash.
+pub inline fn mayContainHash(filter: []const u8, h0: u32) bool {
     if (filter.len < 2) return true;
     const size_bytes = filter.len - 1;
     const tag = filter[size_bytes];
@@ -79,7 +79,7 @@ pub fn mayContain(filter: []const u8, key: []const u8) bool {
     if (k == 0 or k > 30) return true;
 
     const num_bits: u32 = @intCast(size_bytes * 8);
-    var h = fnv1a32(key);
+    var h = h0;
     const delta = if (rotated) (h >> 17) | (h << 15) else (h >> 15) | (h << 17);
     for (0..k) |_| {
         const bit_pos: usize = @intCast(h % num_bits);
@@ -89,6 +89,12 @@ pub fn mayContain(filter: []const u8, key: []const u8) bool {
         h +%= delta;
     }
     return true;
+}
+
+/// Tests whether `key` may be in the filter (zero false negatives).
+pub fn mayContain(filter: []const u8, key: []const u8) bool {
+    if (filter.len < 2) return true;
+    return mayContainHash(filter, fnv1a32(key));
 }
 
 test "bloom filter zero false negatives and low false positives" {

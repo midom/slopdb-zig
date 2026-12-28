@@ -5,6 +5,7 @@ const catalog_mod = @import("catalog.zig");
 const result_mod = @import("result.zig");
 const lsm_mod = @import("../storage/lsm.zig");
 const collation_mod = @import("collation.zig");
+const locking = @import("../db/locking.zig");
 
 const Value = value_mod.Value;
 const Catalog = catalog_mod.Catalog;
@@ -754,6 +755,75 @@ pub fn execUpdatePkDirect(
     return res;
 }
 
+fn acquireRowLockStack(
+    allocator: std.mem.Allocator,
+    lock_mgr: *locking.LockManager,
+    owner_locks: *locking.OwnerLocks,
+    key_slice: []const u8,
+) !void {
+    var stack_rk: [132]u8 = undefined;
+    if (4 + key_slice.len <= stack_rk.len) {
+        @memcpy(stack_rk[0..4], "row:");
+        @memcpy(stack_rk[4 .. 4 + key_slice.len], key_slice);
+        _ = try lock_mgr.acquire(owner_locks, stack_rk[0 .. 4 + key_slice.len], .exclusive, .wait);
+        return;
+    }
+    const heap_rk = try allocator.alloc(u8, 4 + key_slice.len);
+    defer allocator.free(heap_rk);
+    @memcpy(heap_rk[0..4], "row:");
+    @memcpy(heap_rk[4..], key_slice);
+    _ = try lock_mgr.acquire(owner_locks, heap_rk, .exclusive, .wait);
+}
+
+/// Fast explicit-tx PK UPDATE writing directly into `TxOverlay` with stack row lock & binary row patching
+/// (skips full SQL Executor, decodeRow, evalExpr, and encodeRow!).
+pub fn execUpdatePkOverlay(
+    allocator: std.mem.Allocator,
+    plan: *const UpdatePkPlan,
+    overlay: *TxOverlay,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    lock_mgr: *locking.LockManager,
+    owner_locks: *locking.OwnerLocks,
+) !ExecResult {
+    var res = ExecResult.init(allocator);
+    if (plan.pk_param_idx >= params.len) return error.MissingParameter;
+    const pv = params[plan.pk_param_idx];
+    if (pv.isNull()) return res;
+
+    var pk_coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch return res;
+    defer pk_coerced.deinit(allocator);
+
+    var stack_key: [128]u8 = undefined;
+    var heap_key: std.ArrayList(u8) = .empty;
+    defer heap_key.deinit(allocator);
+    const key_slice = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, pk_coerced.val, &stack_key, &heap_key);
+
+    try acquireRowLockStack(allocator, lock_mgr, owner_locks, key_slice);
+
+    var row_buf = value_mod.StackOrHeapBuf{};
+    defer row_buf.deinit(allocator);
+
+    if (plan.overwrites_all_non_pk) {
+        if (!try overlay.existsWithSlot(lsm, snap, key_slice, reader_slot)) return res;
+        try encodePatchedUpdateRow(allocator, plan, pk_coerced.val, null, params, dialect, &row_buf);
+        try overlay.put(key_slice, row_buf.slice(), plan.temporary);
+        res.affected_rows = 1;
+        return res;
+    }
+
+    var pinned = (try overlay.getPinnedWithSlot(allocator, lsm, snap, key_slice, reader_slot)) orelse return res;
+    defer pinned.release();
+
+    try encodePatchedUpdateRow(allocator, plan, pk_coerced.val, pinned.value, params, dialect, &row_buf);
+    try overlay.put(key_slice, row_buf.slice(), plan.temporary);
+    res.affected_rows = 1;
+    return res;
+}
+
 pub fn execDeletePkDirect(
     allocator: std.mem.Allocator,
     plan: *const DeletePkPlan,
@@ -797,6 +867,8 @@ pub fn execDeletePkPlan(
     params: []const Value,
     dialect: value_mod.Dialect,
     reader_slot: ?usize,
+    lock_mgr: ?*locking.LockManager,
+    owner_locks: ?*locking.OwnerLocks,
 ) !ExecResult {
     var res = ExecResult.init(allocator);
     if (plan.param_idx >= params.len) return error.MissingParameter;
@@ -810,6 +882,10 @@ pub fn execDeletePkPlan(
     var heap_key: std.ArrayList(u8) = .empty;
     defer heap_key.deinit(allocator);
     const key_slice = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, coerced.val, &stack_key, &heap_key);
+
+    if (lock_mgr) |lm| {
+        if (owner_locks) |ol| try acquireRowLockStack(allocator, lm, ol, key_slice);
+    }
 
     if (try overlay.existsWithSlot(lsm, snap, key_slice, reader_slot)) {
         try overlay.delete(key_slice, plan.temporary);

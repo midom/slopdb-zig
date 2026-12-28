@@ -609,10 +609,11 @@ pub const SSTableReader = struct {
         range_del_seq: u64 = 0,
     };
 
-    /// Zero-allocation point existence check (min/max -> Bloom -> pinned block binary search).
-    pub fn exists(
+    /// Zero-allocation point existence check using a precomputed Bloom hash.
+    pub fn existsWithHash(
         self: *const SSTableReader,
         user_key: []const u8,
+        key_hash: u32,
         snapshot: u64,
         bcache: ?*cache_mod.BlockCache,
     ) !ExistsResult {
@@ -626,7 +627,7 @@ pub const SSTableReader = struct {
             return res;
         }
 
-        if (!bloom.mayContain(self.filter, user_key)) {
+        if (!bloom.mayContainHash(self.filter, key_hash)) {
             return res;
         }
 
@@ -661,6 +662,16 @@ pub const SSTableReader = struct {
             if (std.mem.order(u8, self.pointIndexKey(blk_idx), user_key) == .gt) break;
         }
         return res;
+    }
+
+    /// Zero-allocation point existence check (min/max -> Bloom -> pinned block binary search).
+    pub fn exists(
+        self: *const SSTableReader,
+        user_key: []const u8,
+        snapshot: u64,
+        bcache: ?*cache_mod.BlockCache,
+    ) !ExistsResult {
+        return self.existsWithHash(user_key, bloom.fnv1a32(user_key), snapshot, bcache);
     }
 
     pub const PinnedLookupResult = struct {

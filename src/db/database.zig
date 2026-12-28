@@ -176,6 +176,7 @@ pub const Database = struct {
             .consistent_snapshot = null,
             .read_barrier = .default,
             .overlay = TxOverlay.init(self.allocator),
+            .commit_muts_scratch = .empty,
             .locks = locking.OwnerLocks.init(self.allocator, sid),
             .savepoints = .empty,
             .user_vars = std.StringHashMap(Value).init(self.allocator),
@@ -494,6 +495,7 @@ pub const Session = struct {
     consistent_snapshot: ?u64,
     read_barrier: ast.ReadBarrierMode,
     overlay: TxOverlay,
+    commit_muts_scratch: std.ArrayList(lsm_mod.Mutation),
     locks: locking.OwnerLocks,
     savepoints: std.ArrayList(Savepoint),
     user_vars: std.StringHashMap(Value),
@@ -520,6 +522,7 @@ pub const Session = struct {
         if (self.reader_slot) |s| self.db.lsm.releaseReaderSlot(s);
         self.db.activity.unregister(self.session_id);
         self.overlay.deinit();
+        self.commit_muts_scratch.deinit(self.allocator);
         self.locks.deinit();
         for (self.savepoints.items) |sp| self.allocator.free(sp.name);
         self.savepoints.deinit(self.allocator);
@@ -576,36 +579,31 @@ pub const Session = struct {
         }
         defer self.cleanupTxState();
 
-        var muts: std.ArrayList(lsm_mod.Mutation) = .empty;
-        defer muts.deinit(self.allocator);
+        try self.overlay.buildMutationsInto(&self.commit_muts_scratch, self.allocator);
         var owned_bufs: std.ArrayList([]u8) = .empty;
         defer {
             for (owned_bufs.items) |b| self.allocator.free(b);
             owned_bufs.deinit(self.allocator);
         }
 
-        const overlay_muts = try self.overlay.buildMutations(self.allocator);
-        defer self.allocator.free(overlay_muts);
-        try muts.appendSlice(self.allocator, overlay_muts);
-
         if (self.tx_catalog_dirty) {
             self.db.catalog_mu.lockSharedUncancelable(self.db.io);
             defer self.db.catalog_mu.unlockShared(self.db.io);
             try self.db.catalog.encodeCatalogMutations(
                 self.allocator,
-                &muts,
+                &self.commit_muts_scratch,
                 &owned_bufs,
                 !self.db.opts.disable_autoincrement_persistence,
             );
         }
 
-        if (muts.items.len > 0) {
+        if (self.commit_muts_scratch.items.len > 0) {
             if (self.db.replication) |rep| {
-                const pos = try rep.propose_wal(rep.ctx, muts.items, durability == .durable);
+                const pos = try rep.propose_wal(rep.ctx, self.commit_muts_scratch.items, durability == .durable);
                 if (self.last_commit_position) |old| self.allocator.free(old);
                 self.last_commit_position = pos;
             } else {
-                _ = try self.db.lsm.writeBatch(muts.items);
+                _ = try self.db.lsm.writeBatch(self.commit_muts_scratch.items);
             }
         }
     }
@@ -630,7 +628,7 @@ pub const Session = struct {
         self.in_tx = false;
         self.tx_aborted = false;
         self.tx_catalog_dirty = false;
-        self.db.activity.setQuery(self.session_id, .idle, "");
+        self.activity_rec.setStateFast(.idle);
     }
 
     pub fn savepoint(self: *Session, name: []const u8) !void {
@@ -908,6 +906,29 @@ pub const Session = struct {
                             self.changes = r.affected_rows;
                             return r;
                         }
+                        if (!self.db.opts.replica) {
+                            fast_dml_res = prepared_plan.execUpdatePkOverlay(
+                                self.allocator,
+                                up,
+                                &self.overlay,
+                                self.db.lsm,
+                                snap,
+                                params,
+                                self.dialect,
+                                self.reader_slot,
+                                &self.db.lock_mgr,
+                                &self.locks,
+                            ) catch |err| {
+                                self.overlay.rollbackTo(overlay_mark) catch {};
+                                self.db.lock_mgr.restore(&self.locks, lock_mark);
+                                if (err == error.Deadlock) {
+                                    self.rollback();
+                                } else if (self.in_tx and self.dialect == .postgres) {
+                                    self.tx_aborted = true;
+                                }
+                                return err;
+                            };
+                        }
                     },
                     .delete_pk => |*dp| {
                         if (implicit_tx and !self.db.opts.replica and self.db.replication == null and !dp.temporary and self.overlay.writes.items.len == 0 and self.db.lock_mgr.active_locks.load(.acquire) == 0) {
@@ -932,9 +953,16 @@ pub const Session = struct {
                             params,
                             self.dialect,
                             self.reader_slot,
+                            if (self.in_tx) &self.db.lock_mgr else null,
+                            if (self.in_tx) &self.locks else null,
                         ) catch |err| {
                             self.overlay.rollbackTo(overlay_mark) catch {};
-                            if (self.in_tx and self.dialect == .postgres) self.tx_aborted = true;
+                            self.db.lock_mgr.restore(&self.locks, lock_mark);
+                            if (err == error.Deadlock) {
+                                self.rollback();
+                            } else if (self.in_tx and self.dialect == .postgres) {
+                                self.tx_aborted = true;
+                            }
                             return err;
                         };
                     },
@@ -1442,6 +1470,34 @@ pub const PreparedStmt = struct {
                                 sess.changes = r.affected_rows;
                                 return r;
                             }
+                            if (sess.in_tx) {
+                                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                                const overlay_mark = sess.overlay.mark();
+                                const lock_mark = sess.locks.mark();
+                                const r = prepared_plan.execUpdatePkOverlay(
+                                    self.allocator,
+                                    up,
+                                    &sess.overlay,
+                                    sess.db.lsm,
+                                    snap,
+                                    params,
+                                    sess.dialect,
+                                    sess.reader_slot,
+                                    &sess.db.lock_mgr,
+                                    &sess.locks,
+                                ) catch |err| {
+                                    sess.overlay.rollbackTo(overlay_mark) catch {};
+                                    sess.db.lock_mgr.restore(&sess.locks, lock_mark);
+                                    if (err == error.Deadlock) {
+                                        sess.rollback();
+                                    } else if (sess.dialect == .postgres) {
+                                        sess.tx_aborted = true;
+                                    }
+                                    return err;
+                                };
+                                sess.changes = r.affected_rows;
+                                return r;
+                            }
                         },
                         .delete_pk => |*dp| {
                             if (implicit_tx and !dp.temporary and sess.overlay.writes.items.len == 0 and sess.db.lock_mgr.active_locks.load(.acquire) == 0) {
@@ -1455,6 +1511,34 @@ pub const PreparedStmt = struct {
                                     sess.dialect,
                                     sess.reader_slot,
                                 );
+                                sess.changes = r.affected_rows;
+                                return r;
+                            }
+                            if (sess.in_tx) {
+                                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                                const overlay_mark = sess.overlay.mark();
+                                const lock_mark = sess.locks.mark();
+                                const r = prepared_plan.execDeletePkPlan(
+                                    self.allocator,
+                                    dp,
+                                    &sess.overlay,
+                                    sess.db.lsm,
+                                    snap,
+                                    params,
+                                    sess.dialect,
+                                    sess.reader_slot,
+                                    &sess.db.lock_mgr,
+                                    &sess.locks,
+                                ) catch |err| {
+                                    sess.overlay.rollbackTo(overlay_mark) catch {};
+                                    sess.db.lock_mgr.restore(&sess.locks, lock_mark);
+                                    if (err == error.Deadlock) {
+                                        sess.rollback();
+                                    } else if (sess.dialect == .postgres) {
+                                        sess.tx_aborted = true;
+                                    }
+                                    return err;
+                                };
                                 sess.changes = r.affected_rows;
                                 return r;
                             }

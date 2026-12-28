@@ -311,20 +311,41 @@ pub const TxOverlay = struct {
         return result;
     }
 
-    /// Builds final deduplicated LSM mutation batch for commit.
-    pub fn buildMutations(self: *const TxOverlay, allocator: std.mem.Allocator) ![]lsm_mod.Mutation {
-        var out: std.ArrayList(lsm_mod.Mutation) = .empty;
-        errdefer out.deinit(allocator);
+    /// Appends final deduplicated LSM mutations into a caller-reusable buffer (zero per-commit heap churn!).
+    pub fn buildMutationsInto(self: *const TxOverlay, out: *std.ArrayList(lsm_mod.Mutation), allocator: std.mem.Allocator) !void {
+        out.clearRetainingCapacity();
+        const count = self.latest.count();
+        if (count == 0) return;
+        try out.ensureTotalCapacity(allocator, count);
+        if (self.writes.items.len == count) {
+            // Contiguous fast path when no duplicate keys occurred in this transaction!
+            for (self.writes.items) |w| {
+                out.appendAssumeCapacity(.{
+                    .op_type = if (w.is_delete) .delete else .value,
+                    .key = w.key,
+                    .value = w.value,
+                    .no_wal = w.no_wal,
+                });
+            }
+            return;
+        }
         var lit = self.latest.valueIterator();
         while (lit.next()) |idx| {
             const w = self.writes.items[idx.*];
-            try out.append(allocator, .{
+            out.appendAssumeCapacity(.{
                 .op_type = if (w.is_delete) .delete else .value,
                 .key = w.key,
                 .value = w.value,
                 .no_wal = w.no_wal,
             });
         }
+    }
+
+    /// Builds final deduplicated LSM mutation batch for commit.
+    pub fn buildMutations(self: *const TxOverlay, allocator: std.mem.Allocator) ![]lsm_mod.Mutation {
+        var out: std.ArrayList(lsm_mod.Mutation) = .empty;
+        errdefer out.deinit(allocator);
+        try self.buildMutationsInto(&out, allocator);
         return try out.toOwnedSlice(allocator);
     }
 };

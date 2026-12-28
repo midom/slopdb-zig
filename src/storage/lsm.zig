@@ -7,6 +7,7 @@ const key_mod = @import("key.zig");
 const wal_mod = @import("wal.zig");
 const manifest_mod = @import("manifest.zig");
 const sstable_mod = @import("sstable.zig");
+const bloom_mod = @import("bloom.zig");
 const memtable_mod = @import("memtable.zig");
 const cache_mod = @import("cache.zig");
 const changelog = @import("changelog.zig");
@@ -342,13 +343,23 @@ pub const StreamingIterator = struct {
     }
 };
 
+const ParallelInstallGroup = struct {
+    mem: *memtable_mod.MemTable,
+    remaining: std.atomic.Value(usize),
+    err_flag: std.atomic.Value(bool),
+};
+
 const GroupCommitWaiter = struct {
     mutations: []const Mutation,
     sync_wal: bool,
     record_cdc: bool,
     require_absent_since: ?u64 = null,
-    state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0), // 0=waiting, 1=done, 2=leader
+    // 0 = waiting, 1 = done, 2 = leader, 3 = parallel_install
+    state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     sleeping: bool = false, // guarded by gq_mu
+    install_group: ?*ParallelInstallGroup = null,
+    install_items: []const memtable_mod.MemTable.BatchItem = &.{},
+    install_seed: u64 = 0,
     seq: u64 = 0,
     err: ?anyerror = null,
     cond: Io.Condition = Io.Condition.init,
@@ -1088,32 +1099,48 @@ pub const LSMTree = struct {
             };
             self.gq_mu.unlock(self.io);
 
-            // Adaptive spin-wait: avoids kernel futex sleep/wake (~25 us) when group commit finishes in ~2-5 us!
-            var spins: usize = 0;
-            while (spins < 4096) : (spins += 1) {
-                if (waiter.state.load(.acquire) != 0) break;
-                std.atomic.spinLoopHint();
-            }
-            var st = waiter.state.load(.acquire);
-            if (st == 0) {
-                self.gq_mu.lockUncancelable(self.io);
-                st = waiter.state.load(.acquire);
-                if (st == 0) {
-                    waiter.sleeping = true;
-                    while (true) {
-                        st = waiter.state.load(.acquire);
-                        if (st != 0) break;
-                        waiter.cond.wait(self.io, &self.gq_mu) catch {};
-                    }
-                    waiter.sleeping = false;
+            // Adaptive spin-wait loop supporting parallel MemTable install (state == 3)!
+            var cur_expected: u8 = 0;
+            while (true) {
+                var spins: usize = 0;
+                while (spins < 4096) : (spins += 1) {
+                    if (waiter.state.load(.acquire) != cur_expected) break;
+                    std.atomic.spinLoopHint();
                 }
-                self.gq_mu.unlock(self.io);
+                var st = waiter.state.load(.acquire);
+                if (st == cur_expected) {
+                    self.gq_mu.lockUncancelable(self.io);
+                    st = waiter.state.load(.acquire);
+                    if (st == cur_expected) {
+                        waiter.sleeping = true;
+                        while (true) {
+                            st = waiter.state.load(.acquire);
+                            if (st != cur_expected) break;
+                            waiter.cond.wait(self.io, &self.gq_mu) catch {};
+                        }
+                        waiter.sleeping = false;
+                    }
+                    self.gq_mu.unlock(self.io);
+                }
+                if (st == 3) {
+                    // Parallel MemTable installation: install our own slice into the lock-free SkipList!
+                    const pg = waiter.install_group.?;
+                    pg.mem.putBatchConcurrent(waiter.install_items, waiter.install_seed) catch |e| {
+                        waiter.err = e;
+                        pg.err_flag.store(true, .release);
+                    };
+                    _ = pg.remaining.fetchSub(1, .acq_rel);
+                    // Wait for leader to publish seq_num and transition state 3 -> 1 (done)
+                    cur_expected = 3;
+                    continue;
+                }
+                if (st == 1) {
+                    if (waiter.err) |e| return e;
+                    return waiter.seq;
+                }
+                // st == 2: we were handed leadership explicitly (`gq_writer_active` remains true)!
+                break;
             }
-            if (st == 1) {
-                if (waiter.err) |e| return e;
-                return waiter.seq;
-            }
-            // st == 2: we were handed leadership explicitly (`gq_writer_active` remains true)!
         } else {
             self.gq_writer_active = true;
             self.gq_mu.unlock(self.io);
@@ -1179,6 +1206,9 @@ pub const LSMTree = struct {
                 }
 
                 var next_seq = base_seq;
+                var any_range_del = false;
+                var leader_item_end: usize = 0;
+                var active_parallel_followers: usize = 0;
                 if (group_err == null) {
                     var leader_ok = true;
                     if (require_absent_since) |pre_snap| {
@@ -1197,12 +1227,15 @@ pub const LSMTree = struct {
                     if (leader_ok) {
                         for (mutations) |m| {
                             next_seq += 1;
+                            if (m.op_type == .range_delete) any_range_del = true;
                             if (!m.no_wal) self.wal_entries_scratch.appendAssumeCapacity(.{ .op_type = m.op_type, .key = m.key, .value = m.value, .seq = next_seq });
                             self.mem_batch_scratch.appendAssumeCapacity(.{ .ik = .{ .user_key = m.key, .seq = next_seq, .op_type = m.op_type }, .value = m.value });
                         }
                         my_seq = next_seq;
+                        leader_item_end = self.mem_batch_scratch.items.len;
                     }
                     for (followers) |fw| {
+                        fw.install_items = &.{};
                         var fw_ok = true;
                         if (fw.require_absent_since) |pre_snap| {
                             if (fw.mutations.len == 1) {
@@ -1218,12 +1251,17 @@ pub const LSMTree = struct {
                             }
                         }
                         if (!fw_ok) continue;
+                        const fw_start_idx = self.mem_batch_scratch.items.len;
+                        fw.install_seed = next_seq +% 1;
                         for (fw.mutations) |m| {
                             next_seq += 1;
+                            if (m.op_type == .range_delete) any_range_del = true;
                             if (!m.no_wal) self.wal_entries_scratch.appendAssumeCapacity(.{ .op_type = m.op_type, .key = m.key, .value = m.value, .seq = next_seq });
                             self.mem_batch_scratch.appendAssumeCapacity(.{ .ik = .{ .user_key = m.key, .seq = next_seq, .op_type = m.op_type }, .value = m.value });
                         }
                         fw.seq = next_seq;
+                        fw.install_items = self.mem_batch_scratch.items[fw_start_idx..self.mem_batch_scratch.items.len];
+                        if (fw.install_items.len > 0) active_parallel_followers += 1;
                     }
                 }
 
@@ -1261,9 +1299,44 @@ pub const LSMTree = struct {
                     }
 
                     if (group_err == null) {
-                        self.mem.putBatch(self.mem_batch_scratch.items) catch |e| {
-                            group_err = e;
-                        };
+                        const use_parallel = !self.mem.is_hash and !any_range_del and active_parallel_followers > 0 and self.mem_batch_scratch.items.len >= 64;
+                        if (use_parallel) {
+                            // Parallel lock-free SkipList install across all participating writer cores!
+                            self.mem.disableTailCache();
+                            var pgroup = ParallelInstallGroup{
+                                .mem = self.mem,
+                                .remaining = std.atomic.Value(usize).init(active_parallel_followers),
+                                .err_flag = std.atomic.Value(bool).init(false),
+                            };
+                            {
+                                self.gq_mu.lockUncancelable(self.io);
+                                defer self.gq_mu.unlock(self.io);
+                                for (followers) |fw| {
+                                    if (fw.install_items.len > 0) {
+                                        fw.install_group = &pgroup;
+                                        if (fw.sleeping) {
+                                            fw.state.store(3, .release);
+                                            fw.cond.signal(self.io);
+                                        } else {
+                                            fw.state.store(3, .release);
+                                        }
+                                    }
+                                }
+                            }
+                            // Leader installs its own slice concurrently with all followers!
+                            if (leader_item_end > 0) {
+                                self.mem.putBatchConcurrent(self.mem_batch_scratch.items[0..leader_item_end], base_seq +% 1) catch |e| {
+                                    my_err = e;
+                                };
+                            }
+                            while (pgroup.remaining.load(.acquire) > 0) {
+                                std.atomic.spinLoopHint();
+                            }
+                        } else {
+                            self.mem.putBatch(self.mem_batch_scratch.items) catch |e| {
+                                group_err = e;
+                            };
+                        }
                     }
                 }
 
@@ -1678,8 +1751,51 @@ pub const LSMTree = struct {
             }
         }
 
+        var key_hash: ?u32 = null;
         for (0..options_mod.max_levels) |lv| {
             const files = self.levels[lv].items;
+            if (files.len == 0) continue;
+
+            // L1..L6 are non-overlapping & sorted by smallest.user_key: O(log F) binary search!
+            if (lv > 0 and files.len > 2) {
+                var any_rd = false;
+                for (files) |*f| if (f.has_range_deletes) {
+                    any_rd = true;
+                    break;
+                };
+                if (!any_rd) {
+                    // Find rightmost file with smallest.user_key <= user_key
+                    var lo: usize = 0;
+                    var hi: usize = files.len;
+                    while (lo < hi) {
+                        const mid = lo + (hi - lo) / 2;
+                        if (std.mem.order(u8, files[mid].smallest.user_key, user_key) != .gt) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    if (lo == 0) continue;
+                    const fm = &files[lo - 1];
+                    if (best_found and fm.max_seq <= best_seq) continue;
+                    if (std.mem.order(u8, user_key, fm.largest.user_key) == .gt) continue;
+                    const reader = self.readers.get(fm.number) orelse continue;
+                    const kh = key_hash orelse blk: {
+                        const h = bloom_mod.fnv1a32(user_key);
+                        key_hash = h;
+                        break :blk h;
+                    };
+                    const tr = try reader.existsWithHash(user_key, kh, snap, self.block_cache);
+                    if (tr.range_del_seq > best_range_seq) best_range_seq = tr.range_del_seq;
+                    if (tr.found and (!best_found or tr.seq > best_seq)) {
+                        best_found = true;
+                        best_deleted = tr.deleted;
+                        best_seq = tr.seq;
+                    }
+                    continue;
+                }
+            }
+
             var i: usize = files.len;
             while (i > 0) {
                 i -= 1;
@@ -1690,7 +1806,12 @@ pub const LSMTree = struct {
                         std.mem.order(u8, user_key, fm.largest.user_key) == .gt) continue;
                 }
                 const reader = self.readers.get(fm.number) orelse continue;
-                const tr = try reader.exists(user_key, snap, self.block_cache);
+                const kh = key_hash orelse blk: {
+                    const h = bloom_mod.fnv1a32(user_key);
+                    key_hash = h;
+                    break :blk h;
+                };
+                const tr = try reader.existsWithHash(user_key, kh, snap, self.block_cache);
                 if (tr.range_del_seq > best_range_seq) best_range_seq = tr.range_del_seq;
                 if (tr.found and (!best_found or tr.seq > best_seq)) {
                     best_found = true;

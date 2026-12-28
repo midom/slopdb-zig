@@ -69,6 +69,17 @@ inline fn varintLen(v: u64) usize {
     return n;
 }
 
+inline fn writeVarintDirect(dst: [*]u8, v: u64) usize {
+    var x = v;
+    var n: usize = 0;
+    while (x >= 0x80) : (n += 1) {
+        dst[n] = @as(u8, @truncate(x)) | 0x80;
+        x >>= 7;
+    }
+    dst[n] = @truncate(x);
+    return n + 1;
+}
+
 pub fn encodeBatchRecordInto(out: *std.ArrayList(u8), allocator: std.mem.Allocator, entries: []const WalEntry) !void {
     out.clearRetainingCapacity();
     var total_bytes: usize = 1; // batch_record_tag
@@ -77,11 +88,27 @@ pub fn encodeBatchRecordInto(out: *std.ArrayList(u8), allocator: std.mem.Allocat
         total_bytes += varintLen(elen) + elen;
     }
     try out.ensureTotalCapacity(allocator, total_bytes);
-    out.appendAssumeCapacity(batch_record_tag);
+    out.items.len = total_bytes;
+    const buf = out.items.ptr;
+    buf[0] = batch_record_tag;
+    var pos: usize = 1;
     for (entries) |entry| {
         const elen: usize = 1 + varintLen(entry.key.len) + entry.key.len + varintLen(entry.value.len) + entry.value.len + 8;
-        try varint.append(out, allocator, elen);
-        try appendSingleRecord(out, allocator, entry);
+        pos += writeVarintDirect(buf + pos, elen);
+        buf[pos] = @intFromEnum(entry.op_type);
+        pos += 1;
+        pos += writeVarintDirect(buf + pos, entry.key.len);
+        if (entry.key.len > 0) {
+            @memcpy(buf[pos .. pos + entry.key.len], entry.key);
+            pos += entry.key.len;
+        }
+        pos += writeVarintDirect(buf + pos, entry.value.len);
+        if (entry.value.len > 0) {
+            @memcpy(buf[pos .. pos + entry.value.len], entry.value);
+            pos += entry.value.len;
+        }
+        std.mem.writeInt(u64, buf[pos..][0..8], entry.seq, .little);
+        pos += 8;
     }
 }
 
@@ -123,7 +150,7 @@ pub const WalWriter = struct {
     block_offset: usize,
     directory_synced: bool,
     disable_sync: bool,
-    wbuf: [65536]u8 = undefined,
+    wbuf: [262144]u8 = undefined,
     wlen: usize = 0,
 
     pub fn create(io: Io, dir: Io.Dir, file_num: u64, disable_sync: bool) !WalWriter {
