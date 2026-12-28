@@ -8,6 +8,7 @@ const CacheKey = struct {
 };
 
 pub const CachedBlock = struct {
+    key: CacheKey,
     data: []u8,
     slot_idx: ?usize = null, // non-null when backed by shard's MmapArena
     shard_idx: u16,
@@ -15,6 +16,9 @@ pub const CachedBlock = struct {
     refcount: std.atomic.Value(u32),
     access_tick: std.atomic.Value(u64),
     referenced: std.atomic.Value(bool),
+    // Intrusive circular CLOCK list pointers (guarded by shard's exclusive lock)
+    clock_prev: ?*CachedBlock = null,
+    clock_next: ?*CachedBlock = null,
 
     pub fn release(self: *CachedBlock) void {
         if (self.refcount.fetchSub(1, .acq_rel) == 1) {
@@ -125,27 +129,71 @@ const MmapArena = struct {
     }
 };
 
-const num_shards: usize = 256;
+const num_shards: usize = 1024;
+const max_hit_slots: usize = 128;
+
+const CacheReaderSlot = struct {
+    active_tag: std.atomic.Value(u32) align(64) = std.atomic.Value(u32).init(0),
+    hits: u64 = 0, // owned exclusively by the thread holding reader_slot (0 atomics!)
+};
+
+const MapVal = struct {
+    data: []u8, // stored inline to eliminate 160 MB *CachedBlock DRAM pointer hop on warm hits!
+    cb: *CachedBlock,
+};
 
 const Shard = struct {
     mu: Io.RwLock align(64),
-    map: std.AutoHashMap(CacheKey, *CachedBlock),
+    map: std.AutoHashMap(CacheKey, MapVal),
+    clock_hand: ?*CachedBlock = null,
     arena: ?MmapArena = null,
     bytes_used: usize,
     capacity: usize,
     tick: std.atomic.Value(u64),
     hits: std.atomic.Value(u64),
     misses: std.atomic.Value(u64),
+
+    fn clockInsert(self: *Shard, cb: *CachedBlock) void {
+        if (self.clock_hand) |hand| {
+            const prev = hand.clock_prev.?;
+            cb.clock_prev = prev;
+            cb.clock_next = hand;
+            prev.clock_next = cb;
+            hand.clock_prev = cb;
+        } else {
+            cb.clock_prev = cb;
+            cb.clock_next = cb;
+            self.clock_hand = cb;
+        }
+    }
+
+    fn clockUnlink(self: *Shard, cb: *CachedBlock) void {
+        const next = cb.clock_next orelse return;
+        const prev = cb.clock_prev orelse return;
+        if (next == cb) {
+            self.clock_hand = null;
+        } else {
+            prev.clock_next = next;
+            next.clock_prev = prev;
+            if (self.clock_hand == cb) self.clock_hand = next;
+        }
+        cb.clock_prev = null;
+        cb.clock_next = null;
+    }
 };
 
-/// 256-shard zero-copy reference-counted SSTable block cache supporting LRU/CLOCK eviction
-/// and Heap/Mmap memory arenas with RwLock shared reads (no 4KB memcpy on cache hits).
+/// 1024-shard zero-copy reference-counted SSTable block cache supporting O(1) CLOCK eviction,
+/// lock-free per-reader-slot warm reads (0 shard mutex atomics!), inline `data` slices,
+/// and Heap/Mmap memory arenas.
 pub const BlockCache = struct {
     allocator: std.mem.Allocator,
     io: Io,
     policy: options_mod.BlockCachePolicy,
     memory_mode: options_mod.BlockCacheMemory,
     shards: [num_shards]Shard,
+    global_writers: std.atomic.Value(u32) align(64),
+    max_reader_slot: std.atomic.Value(usize),
+    reader_slots: [max_hit_slots]CacheReaderSlot,
     total_bytes: std.atomic.Value(usize),
 
     pub fn create(allocator: std.mem.Allocator, io: Io, capacity_bytes: usize, policy: options_mod.BlockCachePolicy) !*BlockCache {
@@ -169,12 +217,16 @@ pub const BlockCache = struct {
             .policy = policy,
             .memory_mode = memory_mode,
             .shards = undefined,
+            .global_writers = std.atomic.Value(u32).init(0),
+            .max_reader_slot = std.atomic.Value(usize).init(0),
+            .reader_slots = @splat(.{}),
             .total_bytes = std.atomic.Value(usize).init(0),
         };
         for (&bc.shards) |*sh| {
             sh.* = .{
                 .mu = Io.RwLock.init,
-                .map = std.AutoHashMap(CacheKey, *CachedBlock).init(allocator),
+                .map = std.AutoHashMap(CacheKey, MapVal).init(allocator),
+                .clock_hand = null,
                 .arena = if (memory_mode == .mmap)
                     MmapArena.init(allocator, per_shard, @max(slot_hint * 2, 8192)) catch null
                 else
@@ -192,8 +244,8 @@ pub const BlockCache = struct {
     pub fn deinit(self: *BlockCache) void {
         for (&self.shards) |*sh| {
             var it = sh.map.valueIterator();
-            while (it.next()) |cb_ptr| {
-                cb_ptr.*.releaseLocked(sh);
+            while (it.next()) |mv| {
+                mv.cb.releaseLocked(sh);
             }
             sh.map.deinit();
             if (sh.arena) |*ar| ar.deinit(self.allocator);
@@ -204,6 +256,7 @@ pub const BlockCache = struct {
     pub fn totalHits(self: *const BlockCache) u64 {
         var sum: u64 = 0;
         for (&self.shards) |*sh| sum += sh.hits.load(.monotonic);
+        for (&self.reader_slots) |*rs| sum += @atomicLoad(u64, &rs.hits, .monotonic);
         return sum;
     }
 
@@ -213,9 +266,184 @@ pub const BlockCache = struct {
         return sum;
     }
 
-    inline fn shardIdx(file_num: u64, offset: u64) usize {
+    pub inline fn shardIdx(file_num: u64, offset: u64) usize {
         const h = (file_num *% 0x9e3779b97f4a7c15) ^ ((offset >> 12) *% 0xbf58476d1ce4e5b9);
         return @intCast((h ^ (h >> 32)) & (num_shards - 1));
+    }
+
+    pub inline fn prefetchShard(self: *const BlockCache, file_num: u64, offset: u64) void {
+        const sh = &self.shards[shardIdx(file_num, offset)];
+        @prefetch(sh, .{ .rw = .read, .locality = 1, .cache = .data });
+    }
+
+    /// Enters lock-free read mode for `reader_slot` (ZERO shard mutex atomics across all 18 cores!).
+    /// Returns `true` if lock-free mode is active (caller MUST call `exitLockFreeRead` before any `putAndPin`),
+    /// or `false` if a cache writer is currently active (caller falls back to shard `lockShared`).
+    pub inline fn enterLockFreeRead(self: *BlockCache, reader_slot: ?usize) bool {
+        const sidx = reader_slot orelse return false;
+        if (sidx >= max_hit_slots) return false;
+        if (self.global_writers.load(.monotonic) != 0) return false;
+        if (sidx + 1 > self.max_reader_slot.load(.monotonic)) {
+            var cur = self.max_reader_slot.load(.monotonic);
+            while (sidx + 1 > cur) {
+                cur = self.max_reader_slot.cmpxchgWeak(cur, sidx + 1, .seq_cst, .monotonic) orelse break;
+            }
+        }
+        const rs = &self.reader_slots[sidx];
+        rs.active_tag.store(1, .seq_cst);
+        if (self.global_writers.load(.seq_cst) == 0) {
+            return true;
+        }
+        rs.active_tag.store(0, .release);
+        return false;
+    }
+
+    pub inline fn exitLockFreeRead(self: *BlockCache, reader_slot: ?usize) void {
+        const sidx = reader_slot orelse return;
+        if (sidx < max_hit_slots) {
+            self.reader_slots[sidx].active_tag.store(0, .release);
+        }
+    }
+
+    /// Lock-free inline slice lookup (ONLY valid while caller holds `enterLockFreeRead() == true`!).
+    /// Zero shard locks, zero refcount atomics, zero `*CachedBlock` pointer dereference!
+    pub inline fn getLockFreeSlice(self: *BlockCache, file_num: u64, offset: u64, reader_slot: ?usize) ?[]const u8 {
+        const sh = &self.shards[shardIdx(file_num, offset)];
+        if (sh.map.get(.{ .file_num = file_num, .offset = offset })) |mv| {
+            if (reader_slot) |sidx| {
+                if (sidx < max_hit_slots) self.reader_slots[sidx].hits += 1;
+            }
+            return mv.data;
+        }
+        _ = sh.misses.fetchAdd(1, .monotonic);
+        return null;
+    }
+
+    inline fn enterWriter(self: *BlockCache) void {
+        _ = self.global_writers.fetchAdd(1, .seq_cst);
+        const hi = @min(self.max_reader_slot.load(.seq_cst), max_hit_slots);
+        for (self.reader_slots[0..hi]) |*rs| {
+            while (rs.active_tag.load(.seq_cst) != 0) {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    inline fn exitWriter(self: *BlockCache) void {
+        _ = self.global_writers.fetchSub(1, .seq_cst);
+    }
+
+    pub const BatchHit = struct {
+        data: ?[]const u8 = null,
+    };
+
+    /// 8-wide pipelined zero-refcount batch lookup with Memory-Level Parallelism:
+    /// Acquires shared locks on distinct shards in strictly ascending shard order (deadlock-free),
+    /// resolves all `n <= 8` inline block slices and prefetches all data blocks in parallel from DRAM,
+    /// invokes `onBatch(ctx, hits[0..n])` while locks are held, then releases all shared locks!
+    pub fn visitBatch8(
+        self: *BlockCache,
+        file_nums: []const u64,
+        offsets: []const u64,
+        reader_slot: ?usize,
+        ctx: anytype,
+        comptime onBatch: fn (@TypeOf(ctx), []const BatchHit) anyerror!void,
+    ) !void {
+        const n = file_nums.len;
+        std.debug.assert(n <= 8 and offsets.len == n);
+        if (n == 0) return;
+
+        var sidxs: [8]u16 = undefined;
+        var sorted_shards: [8]u16 = undefined;
+        for (0..n) |i| {
+            const s: u16 = @intCast(shardIdx(file_nums[i], offsets[i]));
+            sidxs[i] = s;
+            sorted_shards[i] = s;
+        }
+        for (1..n) |i| {
+            const v = sorted_shards[i];
+            var j = i;
+            while (j > 0 and sorted_shards[j - 1] > v) : (j -= 1) {
+                sorted_shards[j] = sorted_shards[j - 1];
+            }
+            sorted_shards[j] = v;
+        }
+
+        var unique_shards: [8]u16 = undefined;
+        var ucount: usize = 0;
+        for (0..n) |i| {
+            if (ucount == 0 or sorted_shards[i] != unique_shards[ucount - 1]) {
+                unique_shards[ucount] = sorted_shards[i];
+                ucount += 1;
+            }
+        }
+        for (unique_shards[0..ucount]) |s| {
+            self.shards[s].mu.lockSharedUncancelable(self.io);
+        }
+        defer {
+            var k = ucount;
+            while (k > 0) {
+                k -= 1;
+                self.shards[unique_shards[k]].mu.unlockShared(self.io);
+            }
+        }
+
+        var hits: [8]BatchHit = @splat(.{});
+        var hit_cnt: u64 = 0;
+        for (0..n) |i| {
+            const sh = &self.shards[sidxs[i]];
+            if (sh.map.get(.{ .file_num = file_nums[i], .offset = offsets[i] })) |mv| {
+                if (!mv.cb.referenced.load(.monotonic)) {
+                    mv.cb.referenced.store(true, .monotonic);
+                }
+                const d = mv.data;
+                hits[i] = .{ .data = d };
+                hit_cnt += 1;
+                if (d.len > 0) {
+                    @prefetch(d.ptr, .{ .rw = .read, .locality = 1, .cache = .data });
+                    if (d.len > 2048) @prefetch(d.ptr + 2048, .{ .rw = .read, .locality = 1, .cache = .data });
+                    if (d.len > 64) @prefetch(d.ptr + d.len - 64, .{ .rw = .read, .locality = 1, .cache = .data });
+                }
+            } else {
+                _ = sh.misses.fetchAdd(1, .monotonic);
+            }
+        }
+        if (hit_cnt > 0) {
+            if (reader_slot) |sidx| {
+                if (sidx < max_hit_slots) self.reader_slots[sidx].hits += hit_cnt;
+            }
+        }
+
+        try onBatch(ctx, hits[0..n]);
+    }
+
+    /// Zero-refcount, zero-copy cache hit visitor: holds shard shared lock across `visitFn`
+    /// so `cb` cannot be evicted and NEVER dirties `cb.refcount` or `sh.hits`!
+    /// Returns `true` if block was found in cache (and `visitFn` ran), `false` on cache miss.
+    pub inline fn visitBlock(
+        self: *BlockCache,
+        file_num: u64,
+        offset: u64,
+        reader_slot: ?usize,
+        ctx: anytype,
+        comptime visitFn: fn (@TypeOf(ctx), []const u8) anyerror!void,
+    ) !bool {
+        const sh = &self.shards[shardIdx(file_num, offset)];
+        sh.mu.lockSharedUncancelable(self.io);
+        defer sh.mu.unlockShared(self.io);
+
+        if (sh.map.get(.{ .file_num = file_num, .offset = offset })) |mv| {
+            if (!mv.cb.referenced.load(.monotonic)) {
+                mv.cb.referenced.store(true, .monotonic);
+            }
+            if (reader_slot) |sidx| {
+                if (sidx < max_hit_slots) self.reader_slots[sidx].hits += 1;
+            }
+            try visitFn(ctx, mv.data);
+            return true;
+        }
+        _ = sh.misses.fetchAdd(1, .monotonic);
+        return false;
     }
 
     /// Zero-copy cache lookup returning a refcounted `PinnedBlock`.
@@ -225,12 +453,12 @@ pub const BlockCache = struct {
         sh.mu.lockSharedUncancelable(self.io);
         defer sh.mu.unlockShared(self.io);
 
-        if (sh.map.get(.{ .file_num = file_num, .offset = offset })) |cb| {
-            _ = cb.refcount.fetchAdd(1, .monotonic);
-            if (!cb.referenced.load(.monotonic)) {
-                cb.referenced.store(true, .monotonic);
+        if (sh.map.get(.{ .file_num = file_num, .offset = offset })) |mv| {
+            _ = mv.cb.refcount.fetchAdd(1, .monotonic);
+            if (!mv.cb.referenced.load(.monotonic)) {
+                mv.cb.referenced.store(true, .monotonic);
             }
-            return .{ .data = cb.data, .block = cb, .owned_allocator = null };
+            return .{ .data = mv.data, .block = mv.cb, .owned_allocator = null };
         }
         _ = sh.misses.fetchAdd(1, .monotonic);
         return null;
@@ -256,42 +484,41 @@ pub const BlockCache = struct {
         const sh = &self.shards[sidx];
         if (data.len > sh.capacity) return null;
 
+        self.enterWriter();
+        defer self.exitWriter();
+
         sh.mu.lockUncancelable(self.io);
         defer sh.mu.unlock(self.io);
 
         const key = CacheKey{ .file_num = file_num, .offset = offset };
         if (sh.map.get(key)) |existing| {
-            _ = existing.refcount.fetchAdd(1, .monotonic);
-            return .{ .data = existing.data, .block = existing, .owned_allocator = null };
+            _ = existing.cb.refcount.fetchAdd(1, .monotonic);
+            return .{ .data = existing.data, .block = existing.cb, .owned_allocator = null };
         }
 
-        // Evict while over budget
-        while (sh.bytes_used + data.len > sh.capacity and sh.map.count() > 0) {
-            var victim_key: ?CacheKey = null;
-            var min_tick: u64 = std.math.maxInt(u64);
-            var it = sh.map.iterator();
-            while (it.next()) |kv| {
-                const cb = kv.value_ptr.*;
-                if (self.policy == .clock) {
-                    if (!cb.referenced.load(.monotonic)) {
-                        victim_key = kv.key_ptr.*;
-                        break;
-                    }
-                    cb.referenced.store(false, .monotonic);
+        // O(1) amortized circular CLOCK eviction (never O(N) scans at 1GB–10GB cache sizes!)
+        while (sh.bytes_used + data.len > sh.capacity and sh.clock_hand != null) {
+            var hand = sh.clock_hand.?;
+            var victim: *CachedBlock = hand;
+            var scanned: usize = 0;
+            const max_scan = sh.map.count() * 2 + 1;
+            while (scanned < max_scan) : (scanned += 1) {
+                if (!hand.referenced.load(.monotonic)) {
+                    victim = hand;
+                    break;
                 }
-                const tk = cb.access_tick.load(.monotonic);
-                if (tk < min_tick) {
-                    min_tick = tk;
-                    victim_key = kv.key_ptr.*;
-                }
+                hand.referenced.store(false, .monotonic);
+                hand = hand.clock_next orelse break;
+            } else {
+                victim = hand;
             }
-            if (victim_key) |vk| {
-                if (sh.map.fetchRemove(vk)) |removed| {
-                    sh.bytes_used -= removed.value.data.len;
-                    _ = self.total_bytes.fetchSub(removed.value.data.len, .monotonic);
-                    removed.value.releaseLocked(sh);
-                }
-            } else break;
+            sh.clock_hand = victim.clock_next;
+            sh.clockUnlink(victim);
+            if (sh.map.fetchRemove(victim.key)) |removed| {
+                sh.bytes_used -= removed.value.data.len;
+                _ = self.total_bytes.fetchSub(removed.value.data.len, .monotonic);
+                removed.value.cb.releaseLocked(sh);
+            }
         }
 
         var stored_slice: []u8 = undefined;
@@ -318,16 +545,17 @@ pub const BlockCache = struct {
         };
         const tk = sh.tick.fetchAdd(1, .monotonic) + 1;
         cb.* = .{
+            .key = key,
             .data = stored_slice,
             .slot_idx = slot_idx,
             .shard_idx = @intCast(sidx),
             .cache = self,
             .refcount = std.atomic.Value(u32).init(2), // 1 for map + 1 for returned PinnedBlock
             .access_tick = std.atomic.Value(u64).init(tk),
-            .referenced = std.atomic.Value(bool).init(true),
+            .referenced = std.atomic.Value(bool).init(false),
         };
 
-        sh.map.put(key, cb) catch {
+        sh.map.put(key, .{ .data = stored_slice, .cb = cb }) catch {
             if (slot_idx) |si| {
                 if (sh.arena) |*ar| ar.freeSlot(self.allocator, si);
             } else {
@@ -336,12 +564,16 @@ pub const BlockCache = struct {
             self.allocator.destroy(cb);
             return null;
         };
+        sh.clockInsert(cb);
         sh.bytes_used += stored_slice.len;
         _ = self.total_bytes.fetchAdd(stored_slice.len, .monotonic);
         return .{ .data = cb.data, .block = cb, .owned_allocator = null };
     }
 
     pub fn evictFile(self: *BlockCache, file_num: u64) void {
+        self.enterWriter();
+        defer self.exitWriter();
+
         for (&self.shards) |*sh| {
             sh.mu.lockUncancelable(self.io);
             defer sh.mu.unlock(self.io);
@@ -355,9 +587,10 @@ pub const BlockCache = struct {
             }
             for (to_remove.items) |k| {
                 if (sh.map.fetchRemove(k)) |removed| {
+                    sh.clockUnlink(removed.value.cb);
                     sh.bytes_used -= removed.value.data.len;
                     _ = self.total_bytes.fetchSub(removed.value.data.len, .monotonic);
-                    removed.value.releaseLocked(sh);
+                    removed.value.cb.releaseLocked(sh);
                 }
             }
         }

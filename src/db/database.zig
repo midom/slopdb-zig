@@ -67,8 +67,14 @@ pub const Database = struct {
         const lsm = try lsm_mod.LSMTree.open(allocator, io, dir_path, opts);
         errdefer lsm.close() catch {};
 
-        // Purge any leftover temporary table keys [0x03, 0x04) on open
-        _ = try lsm.deleteRange(&[_]u8{0x03}, &[_]u8{0x04}, true);
+        // Purge any leftover temporary table keys [0x03, 0x04) on open (only if present, avoiding empty tombstones)
+        {
+            var tmp_it = try lsm.newStreamingIterator(allocator, lsm.currentSequence(), &[_]u8{0x03}, &[_]u8{0x04});
+            defer tmp_it.deinit();
+            if (tmp_it.isValid()) {
+                _ = try lsm.deleteRange(&[_]u8{0x03}, &[_]u8{0x04}, true);
+            }
+        }
 
         var cat = try Catalog.init(allocator);
         errdefer cat.deinit();
@@ -861,6 +867,18 @@ pub const Session = struct {
                             self.reader_slot,
                         );
                     },
+                    .point_in_select => |*pis| {
+                        return prepared_plan.execPointInSelectPlan(
+                            self.allocator,
+                            pis,
+                            &self.overlay,
+                            self.db.lsm,
+                            snap,
+                            params,
+                            self.dialect,
+                            self.reader_slot,
+                        );
+                    },
                     .insert_plan => |*ip| {
                         if (implicit_tx and !self.db.opts.replica and self.db.replication == null and !ip.temporary and self.overlay.writes.items.len == 0) {
                             const r = try prepared_plan.execInsertPlanDirect(
@@ -1396,6 +1414,18 @@ pub const PreparedStmt = struct {
                         sess.dialect,
                         sess.reader_slot,
                     );
+                } else if (self.plan == .point_in_select) {
+                    defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                    return prepared_plan.execPointInSelectPlan(
+                        self.allocator,
+                        &self.plan.point_in_select,
+                        &sess.overlay,
+                        sess.db.lsm,
+                        snap,
+                        params,
+                        sess.dialect,
+                        sess.reader_slot,
+                    );
                 }
                 sess.db.exitCatalogRead(sess.reader_slot, used_slot);
             } else if (!sess.db.opts.replica and (self.parsed.stmt == .insert or self.parsed.stmt == .update or self.parsed.stmt == .delete)) {
@@ -1601,6 +1631,58 @@ pub const PreparedStmt = struct {
             v.* = .null_val;
         }
         return true;
+    }
+
+    /// Zero-allocation multi-row execution for `WHERE pk IN (?, ?, ...)` writing directly
+    /// into caller-owned `out_rows` (reusing existing BLOB/TEXT buffers in-place across queries!).
+    /// Returns the number of matching rows written into `out_rows`.
+    pub fn queryRowsInto(self: *PreparedStmt, params: []const Value, out_rows: [][]Value) !usize {
+        const sess = self.session;
+        if (!sess.tx_aborted and sess.db.replication == null and params.len > 0 and self.parsed.stmt == .query and self.parsed.stmt.query.locking.mode == .none) {
+            var fast_snap: ?lsm_mod.SnapshotHandle = null;
+            const snap = if (sess.in_tx and sess.isolation == .repeatable_read) blk: {
+                if (sess.consistent_snapshot == null) {
+                    sess.consistent_snapshot = try sess.db.lsm.snapshot();
+                }
+                break :blk sess.consistent_snapshot.?;
+            } else blk: {
+                const fh = try sess.db.lsm.acquireSlotSnapshot(sess.reader_slot);
+                fast_snap = fh;
+                break :blk fh.seq;
+            };
+            defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
+
+            const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
+            self.ensurePlanLocked();
+            if (self.plan == .point_in_select) {
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                return prepared_plan.execPointInSelectInto(
+                    self.allocator,
+                    &self.plan.point_in_select,
+                    &sess.overlay,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    sess.reader_slot,
+                    out_rows,
+                );
+            }
+            sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+        }
+
+        var res = try sess.execParsed(&self.parsed, params);
+        defer res.deinit();
+        if (res.rows.items.len > out_rows.len) return error.BufferTooSmall;
+        for (res.rows.items, 0..) |row, ri| {
+            if (out_rows[ri].len < row.len) return error.BufferTooSmall;
+            for (row, 0..) |*v, ci| {
+                out_rows[ri][ci].deinit(self.allocator);
+                out_rows[ri][ci] = v.*;
+                v.* = .null_val;
+            }
+        }
+        return res.rows.items.len;
     }
 };
 

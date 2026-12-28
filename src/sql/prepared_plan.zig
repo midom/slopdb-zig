@@ -34,6 +34,28 @@ pub const PointSelectPlan = struct {
     }
 };
 
+pub const PointInSelectPlan = struct {
+    table_name: []u8,
+    row_prefix: [11]u8,
+    num_table_cols: usize,
+    pk_col_idx: usize,
+    pk_type_spec: value_mod.TypeSpec,
+    pk_collation: collation_mod.Collation,
+    param_indices: []usize, // 0-based parameter indices for WHERE pk IN (?, ?, ...)
+    proj_slots: []usize,
+    proj_names: [][]u8,
+    proj_specs: []value_mod.TypeSpec,
+
+    pub fn deinit(self: *PointInSelectPlan, allocator: std.mem.Allocator) void {
+        allocator.free(self.table_name);
+        allocator.free(self.param_indices);
+        allocator.free(self.proj_slots);
+        for (self.proj_names) |n| allocator.free(n);
+        allocator.free(self.proj_names);
+        allocator.free(self.proj_specs);
+    }
+};
+
 pub const TypedPredOp = enum { eq, neq, lt, lte, gt, gte };
 
 pub const TypedColPred = struct {
@@ -149,6 +171,7 @@ pub const DeletePkPlan = struct {
 
 pub const CompiledPlan = union(enum) {
     point_select: PointSelectPlan,
+    point_in_select: PointInSelectPlan,
     insert_plan: InsertPlan,
     update_pk: UpdatePkPlan,
     delete_pk: DeletePkPlan,
@@ -157,6 +180,7 @@ pub const CompiledPlan = union(enum) {
     pub fn deinit(self: *CompiledPlan, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .point_select => |*ps| ps.deinit(allocator),
+            .point_in_select => |*pis| pis.deinit(allocator),
             .insert_plan => |*ip| ip.deinit(allocator),
             .update_pk => |*up| up.deinit(allocator),
             .delete_pk => |*dp| dp.deinit(allocator),
@@ -189,7 +213,9 @@ pub fn compilePlan(
     const fr = sel.from orelse return .none;
     if (fr.* != .table) return .none;
     const wh = sel.where orelse return .none;
-    if (wh.* != .binary or wh.binary.op != .eq) return .none;
+    const is_eq = (wh.* == .binary and wh.binary.op == .eq);
+    const is_in = (wh.* == .in_list and !wh.in_list.negated and wh.in_list.values.len > 0);
+    if (!is_eq and !is_in) return .none;
 
     const canon = try Catalog.canonicalName(allocator, fr.table.schema, fr.table.name, current_schema);
     defer allocator.free(canon);
@@ -199,14 +225,28 @@ pub fn compilePlan(
     const pk_name = tbl.pk_columns.items[0];
     const pk_idx = tbl.findColumnIndex(pk_name) orelse return .none;
 
-    // Check `pk = ?` (parameterized point lookup; AST param.index is 1-based)
     var param_idx_opt: ?usize = null;
-    if (wh.binary.left.* == .column_ref and std.ascii.eqlIgnoreCase(wh.binary.left.column_ref.column, pk_name) and wh.binary.right.* == .param) {
-        if (wh.binary.right.param.index > 0) param_idx_opt = wh.binary.right.param.index - 1;
-    } else if (wh.binary.right.* == .column_ref and std.ascii.eqlIgnoreCase(wh.binary.right.column_ref.column, pk_name) and wh.binary.left.* == .param) {
-        if (wh.binary.left.param.index > 0) param_idx_opt = wh.binary.left.param.index - 1;
+    var in_params: std.ArrayList(usize) = .empty;
+    errdefer in_params.deinit(allocator);
+
+    if (is_eq) {
+        if (wh.binary.left.* == .column_ref and std.ascii.eqlIgnoreCase(wh.binary.left.column_ref.column, pk_name) and wh.binary.right.* == .param) {
+            if (wh.binary.right.param.index > 0) param_idx_opt = wh.binary.right.param.index - 1;
+        } else if (wh.binary.right.* == .column_ref and std.ascii.eqlIgnoreCase(wh.binary.right.column_ref.column, pk_name) and wh.binary.left.* == .param) {
+            if (wh.binary.left.param.index > 0) param_idx_opt = wh.binary.left.param.index - 1;
+        }
+        if (param_idx_opt == null) return .none;
+    } else {
+        if (wh.in_list.expr.* != .column_ref or !std.ascii.eqlIgnoreCase(wh.in_list.expr.column_ref.column, pk_name)) return .none;
+        try in_params.ensureTotalCapacity(allocator, wh.in_list.values.len);
+        for (wh.in_list.values) |ve| {
+            if (ve.* != .param or ve.param.index == 0) {
+                in_params.deinit(allocator);
+                return .none;
+            }
+            in_params.appendAssumeCapacity(ve.param.index - 1);
+        }
     }
-    const param_idx = param_idx_opt orelse return .none;
 
     // Resolve all projected items directly to column slots
     var slots: std.ArrayList(usize) = .empty;
@@ -229,13 +269,34 @@ pub fn compilePlan(
                 }
             },
             .expr => |ex| {
-                if (ex.expr.* != .column_ref) return .none;
-                const ci = tbl.findColumnIndex(ex.expr.column_ref.column) orelse return .none;
+                if (ex.expr.* != .column_ref) {
+                    in_params.deinit(allocator);
+                    return .none;
+                }
+                const ci = tbl.findColumnIndex(ex.expr.column_ref.column) orelse {
+                    in_params.deinit(allocator);
+                    return .none;
+                };
                 try slots.append(allocator, ci);
                 try names.append(allocator, try allocator.dupe(u8, ex.alias orelse tbl.columns.items[ci].name));
                 try specs.append(allocator, tbl.columns.items[ci].type_spec);
             },
         }
+    }
+
+    if (is_in) {
+        return .{ .point_in_select = .{
+            .table_name = try allocator.dupe(u8, canon),
+            .row_prefix = tbl.rowPrefix(),
+            .num_table_cols = tbl.columns.items.len,
+            .pk_col_idx = pk_idx,
+            .pk_type_spec = tbl.columns.items[pk_idx].type_spec,
+            .pk_collation = tbl.columns.items[pk_idx].effectiveCollation(tbl.default_collation, catalog.collation),
+            .param_indices = try in_params.toOwnedSlice(allocator),
+            .proj_slots = try slots.toOwnedSlice(allocator),
+            .proj_names = try names.toOwnedSlice(allocator),
+            .proj_specs = try specs.toOwnedSlice(allocator),
+        } };
     }
 
     return .{ .point_select = .{
@@ -245,7 +306,7 @@ pub fn compilePlan(
         .pk_col_idx = pk_idx,
         .pk_type_spec = tbl.columns.items[pk_idx].type_spec,
         .pk_collation = tbl.columns.items[pk_idx].effectiveCollation(tbl.default_collation, catalog.collation),
-        .param_idx = param_idx,
+        .param_idx = param_idx_opt.?,
         .proj_slots = try slots.toOwnedSlice(allocator),
         .proj_names = try names.toOwnedSlice(allocator),
         .proj_specs = try specs.toOwnedSlice(allocator),
@@ -912,6 +973,224 @@ fn encodePointKeyStack(
     try heap_buf.appendSlice(allocator, &plan.row_prefix);
     try value_mod.appendClusteredValue(heap_buf, allocator, coerced, plan.pk_collation);
     return heap_buf.items;
+}
+
+/// Zero-allocation batched `WHERE pk IN (?, ?, ...)` execution writing directly into caller-owned `out_rows`.
+/// Uses batched 2-stage pipelined `multiVisitSorted20BKeysWithSlot` (1 slot acquire, monotonic SSTable cursor,
+/// zero-refcount `BlockCache.visitBlock`, and in-place Value buffer reuse -> 0 malloc / 0 free per query!).
+pub fn execPointInSelectInto(
+    allocator: std.mem.Allocator,
+    plan: *const PointInSelectPlan,
+    overlay: *const TxOverlay,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    if (plan.pk_type_spec.col_type == .integer and plan.pk_type_spec.logical_type != .boolean and plan.param_indices.len <= 512 and overlay.writes.items.len == 0) {
+        var int_keys: [512]i64 = undefined;
+        var count: usize = 0;
+        for (plan.param_indices) |pidx| {
+            if (pidx >= params.len) return error.MissingParameter;
+            const pv = params[pidx];
+            if (pv.isNull()) continue;
+            var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch continue;
+            defer coerced.deinit(allocator);
+            if (coerced.val == .integer) {
+                int_keys[count] = coerced.val.integer;
+                count += 1;
+            }
+        }
+        const ks = int_keys[0..count];
+        if (ks.len > 1) std.sort.pdq(i64, ks, {}, std.sort.asc(i64));
+
+        var enc_keys: [512][20]u8 = undefined;
+        var ucount: usize = 0;
+        var prev_k: i64 = 0;
+        for (ks, 0..) |k, idx| {
+            if (idx > 0 and k == prev_k) continue;
+            prev_k = k;
+            @memcpy(enc_keys[ucount][0..11], &plan.row_prefix);
+            enc_keys[ucount][11] = 0x01;
+            const enc_u: u64 = @as(u64, @bitCast(k)) ^ (@as(u64, 1) << 63);
+            std.mem.writeInt(u64, enc_keys[ucount][12..20], enc_u, .big);
+            ucount += 1;
+        }
+
+        const DecodeCtx = struct {
+            allocator: std.mem.Allocator,
+            num_table_cols: usize,
+            proj_slots: []const usize,
+            out_rows: [][]Value,
+            written: usize = 0,
+
+            fn onFound(c: *@This(), val_bytes: []const u8) !void {
+                if (c.written >= c.out_rows.len) return error.BufferTooSmall;
+                try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, c.out_rows[c.written]);
+                c.written += 1;
+            }
+        };
+
+        var dctx = DecodeCtx{
+            .allocator = allocator,
+            .num_table_cols = plan.num_table_cols,
+            .proj_slots = plan.proj_slots,
+            .out_rows = out_rows,
+        };
+        try lsm.multiVisitSorted20BKeysWithSlot(allocator, enc_keys[0..ucount], snap, reader_slot, &dctx, DecodeCtx.onFound);
+        return dctx.written;
+    }
+
+    // Fallback: reuse execPointInSelectPlan
+    var res = try execPointInSelectPlan(allocator, plan, overlay, lsm, snap, params, dialect, reader_slot);
+    defer res.deinit();
+    if (res.rows.items.len > out_rows.len) return error.BufferTooSmall;
+    for (res.rows.items, 0..) |row, ri| {
+        if (out_rows[ri].len < row.len) return error.BufferTooSmall;
+        for (row, 0..) |*v, ci| {
+            out_rows[ri][ci].deinit(allocator);
+            out_rows[ri][ci] = v.*;
+            v.* = .null_val;
+        }
+    }
+    return res.rows.items.len;
+}
+
+/// Executes a compiled parameterized `WHERE pk IN (?, ?, ...)` multi-key lookup directly
+/// with batched 2-stage pipelined `multiVisitSorted20BKeysWithSlot` (lock-free reader_slot,
+/// monotonic SSTable cursor, and zero-refcount `BlockCache.visitBlock`)!
+pub fn execPointInSelectPlan(
+    allocator: std.mem.Allocator,
+    plan: *const PointInSelectPlan,
+    overlay: *const TxOverlay,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+) !ExecResult {
+    var res = ExecResult.init(allocator);
+    errdefer res.deinit();
+    try res.columns.ensureTotalCapacity(allocator, plan.proj_names.len);
+    for (plan.proj_names, 0..) |nm, i| {
+        try res.addColumn(nm, plan.proj_specs[i]);
+    }
+    try res.rows.ensureTotalCapacity(allocator, plan.param_indices.len);
+
+    // Fast path for integer PKs (<= 512 keys): sort & deduplicate i64s on stack + 2-stage pipelined visit!
+    if (plan.pk_type_spec.col_type == .integer and plan.pk_type_spec.logical_type != .boolean and plan.param_indices.len <= 512) {
+        var int_keys: [512]i64 = undefined;
+        var count: usize = 0;
+        for (plan.param_indices) |pidx| {
+            if (pidx >= params.len) return error.MissingParameter;
+            const pv = params[pidx];
+            if (pv.isNull()) continue;
+            var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch continue;
+            defer coerced.deinit(allocator);
+            if (coerced.val == .integer) {
+                int_keys[count] = coerced.val.integer;
+                count += 1;
+            }
+        }
+        const ks = int_keys[0..count];
+        if (ks.len > 1) std.sort.pdq(i64, ks, {}, std.sort.asc(i64));
+
+        if (overlay.writes.items.len == 0) {
+            var enc_keys: [512][20]u8 = undefined;
+            var ucount: usize = 0;
+            var prev_k: i64 = 0;
+            for (ks, 0..) |k, idx| {
+                if (idx > 0 and k == prev_k) continue;
+                prev_k = k;
+                @memcpy(enc_keys[ucount][0..11], &plan.row_prefix);
+                enc_keys[ucount][11] = 0x01;
+                const enc_u: u64 = @as(u64, @bitCast(k)) ^ (@as(u64, 1) << 63);
+                std.mem.writeInt(u64, enc_keys[ucount][12..20], enc_u, .big);
+                ucount += 1;
+            }
+
+            const AppendCtx = struct {
+                allocator: std.mem.Allocator,
+                num_table_cols: usize,
+                proj_slots: []const usize,
+                res: *ExecResult,
+
+                fn onFound(c: *@This(), val_bytes: []const u8) !void {
+                    const out_row = try c.allocator.alloc(Value, c.proj_slots.len);
+                    @memset(out_row, .null_val);
+                    errdefer value_mod.freeRow(c.allocator, out_row);
+                    try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, out_row);
+                    try c.res.addRow(out_row);
+                }
+            };
+            var actx = AppendCtx{
+                .allocator = allocator,
+                .num_table_cols = plan.num_table_cols,
+                .proj_slots = plan.proj_slots,
+                .res = &res,
+            };
+            try lsm.multiVisitSorted20BKeysWithSlot(allocator, enc_keys[0..ucount], snap, reader_slot, &actx, AppendCtx.onFound);
+            return res;
+        }
+
+        var key_buf: [20]u8 = undefined;
+        @memcpy(key_buf[0..11], &plan.row_prefix);
+        key_buf[11] = 0x01;
+        var prev_k: i64 = 0;
+        for (ks, 0..) |k, idx| {
+            if (idx > 0 and k == prev_k) continue;
+            prev_k = k;
+            const enc_u: u64 = @as(u64, @bitCast(k)) ^ (@as(u64, 1) << 63);
+            std.mem.writeInt(u64, key_buf[12..20], enc_u, .big);
+
+            if (try overlay.getPinnedWithSlot(allocator, lsm, snap, &key_buf, reader_slot)) |pinned_const| {
+                var pinned = pinned_const;
+                defer pinned.release();
+                const out_row = try allocator.alloc(Value, plan.proj_slots.len);
+                @memset(out_row, .null_val);
+                errdefer value_mod.freeRow(allocator, out_row);
+                try value_mod.decodeRowProjectedReuse(allocator, pinned.value, plan.num_table_cols, plan.proj_slots, out_row);
+                try res.addRow(out_row);
+            }
+        }
+        return res;
+    }
+
+    // General path for arbitrary PK types or > 512 keys
+    var seen = std.StringHashMap(void).init(allocator);
+    defer {
+        var kit = seen.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        seen.deinit();
+    }
+    var stack_key: [128]u8 = undefined;
+    var heap_key: std.ArrayList(u8) = .empty;
+    defer heap_key.deinit(allocator);
+
+    for (plan.param_indices) |pidx| {
+        if (pidx >= params.len) return error.MissingParameter;
+        const pv = params[pidx];
+        if (pv.isNull()) continue;
+        var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch continue;
+        defer coerced.deinit(allocator);
+        heap_key.clearRetainingCapacity();
+        const key_slice = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, coerced.val, &stack_key, &heap_key);
+        if (seen.contains(key_slice)) continue;
+        try seen.put(try allocator.dupe(u8, key_slice), {});
+
+        if (try overlay.getPinnedWithSlot(allocator, lsm, snap, key_slice, reader_slot)) |pinned_const| {
+            var pinned = pinned_const;
+            defer pinned.release();
+            const out_row = try allocator.alloc(Value, plan.proj_slots.len);
+            @memset(out_row, .null_val);
+            errdefer value_mod.freeRow(allocator, out_row);
+            try value_mod.decodeRowProjectedReuse(allocator, pinned.value, plan.num_table_cols, plan.proj_slots, out_row);
+            try res.addRow(out_row);
+        }
+    }
+    return res;
 }
 
 /// Executes a compiled parameterized point-select plan directly against `TxOverlay`/`LSMTree` with zero AST interpretation!

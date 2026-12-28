@@ -394,6 +394,100 @@ pub fn findPointInternalKey(data: []const u8, user_key: []const u8, snapshot: u6
     var key_buf: [512]u8 = undefined;
     var key_len: usize = 0;
 
+    // Fast path for 20-byte clustered integer PKs (12B prefix + 8B big-endian key):
+    // single u64 compare once prefix matches + 1-byte varint fast decode!
+    if (user_key.len == 20) {
+        const target_hi = std.mem.readInt(u64, user_key[0..8], .big);
+        const target_mid = std.mem.readInt(u32, user_key[8..12], .big);
+        const target_lo = std.mem.readInt(u64, user_key[12..20], .big);
+        var pfx12_matched = false;
+
+        while (pos < restarts_offset) {
+            var shared: usize = undefined;
+            var unshared: usize = undefined;
+            var vlen: usize = undefined;
+            if (pos + 3 <= restarts_offset and (data[pos] | data[pos + 1] | data[pos + 2]) < 0x80) {
+                shared = data[pos];
+                unshared = data[pos + 1];
+                vlen = data[pos + 2];
+                pos += 3;
+            } else {
+                const d_shared = try decodeSmallVarint(data[pos..restarts_offset]);
+                pos += d_shared.bytes_read;
+                const d_unshared = try decodeSmallVarint(data[pos..restarts_offset]);
+                pos += d_unshared.bytes_read;
+                const d_vlen = try decodeSmallVarint(data[pos..restarts_offset]);
+                pos += d_vlen.bytes_read;
+                shared = d_shared.value;
+                unshared = d_unshared.value;
+                vlen = d_vlen.value;
+            }
+
+            const new_len = shared + unshared;
+            if (shared > key_len or pos + unshared + vlen > restarts_offset) return error.CorruptBlock;
+            if (new_len > key_buf.len or new_len < 8) return error.KeyTooLongForFastPath;
+
+            if (unshared > 0) @memcpy(key_buf[shared..new_len], data[pos .. pos + unshared]);
+            key_len = new_len;
+            pos += unshared;
+            const val = data[pos .. pos + vlen];
+            pos += vlen;
+
+            if (key_len == 28) {
+                if (!pfx12_matched or shared < 12) {
+                    const cur_hi = std.mem.readInt(u64, key_buf[0..8], .big);
+                    if (cur_hi < target_hi) {
+                        pfx12_matched = false;
+                        continue;
+                    }
+                    if (cur_hi > target_hi) return .passed;
+                    const cur_mid = std.mem.readInt(u32, key_buf[8..12], .big);
+                    if (cur_mid < target_mid) {
+                        pfx12_matched = false;
+                        continue;
+                    }
+                    if (cur_mid > target_mid) return .passed;
+                    pfx12_matched = true;
+                }
+                const cur_lo = std.mem.readInt(u64, key_buf[12..20], .big);
+                if (cur_lo < target_lo) continue;
+                if (cur_lo > target_lo) return .passed;
+
+                const trailer = std.mem.readInt(u64, key_buf[20..28], .little);
+                const op_raw: u8 = @truncate(trailer & 0xff);
+                const seq = trailer >> 8;
+                if (op_raw == @intFromEnum(key_mod.OpType.range_delete)) continue;
+                if (seq <= snapshot) {
+                    return .{ .found = .{
+                        .seq = seq,
+                        .deleted = (op_raw == @intFromEnum(key_mod.OpType.delete)),
+                        .value = val,
+                    } };
+                }
+                continue;
+            }
+            pfx12_matched = false;
+
+            const cur_uk = key_buf[0 .. key_len - 8];
+            const ord = std.mem.order(u8, cur_uk, user_key);
+            if (ord == .lt) continue;
+            if (ord == .gt) return .passed;
+
+            const trailer = std.mem.readInt(u64, key_buf[key_len - 8 ..][0..8], .little);
+            const op_raw: u8 = @truncate(trailer & 0xff);
+            const seq = trailer >> 8;
+            if (op_raw == @intFromEnum(key_mod.OpType.range_delete)) continue;
+            if (seq <= snapshot) {
+                return .{ .found = .{
+                    .seq = seq,
+                    .deleted = (op_raw == @intFromEnum(key_mod.OpType.delete)),
+                    .value = val,
+                } };
+            }
+        }
+        return .not_found;
+    }
+
     while (pos < restarts_offset) {
         const d_shared = try decodeSmallVarint(data[pos..restarts_offset]);
         pos += d_shared.bytes_read;

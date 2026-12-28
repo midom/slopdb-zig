@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const lsm_mod = @import("../storage/lsm.zig");
+const sstable_mod = @import("../storage/sstable.zig");
 const manifest_mod = @import("../storage/manifest.zig");
 const db_mod = @import("../db/database.zig");
 const value_mod = @import("../sql/value.zig");
@@ -37,7 +38,7 @@ pub const BENCH_USAGE =
     \\Usage: zlopdb bench <subcommand> [options]
     \\
     \\Subcommands:
-    \\  select   [--rows N] [--queries N] [--threads N] [--seconds S] [--cache-bytes N] [--reuse-results] [--dir PATH] [--mmap-cache] [--mysql host:port] [--postgres host:port] [--user U]
+    \\  select   [--rows N] [--queries N] [--threads N] [--seconds S] [--warmup S] [--keys-per-query N] [--row-bytes N] [--kv] [--zipf THETA] [--cache-bytes N] [--reuse-results] [--dir PATH] [--mmap-cache] [--mysql host:port] [--postgres host:port] [--user U]
     \\  write    [--rows N] [--batch N] [--threads N] [--workload insert-sequential|insert-random|update-random] [--dir PATH] [--no-wal-fsync] [--mmap-cache]
     \\  tpcc     [--warehouses N] [--txns N] [--dir PATH] [--no-wal-fsync]
     \\  tpch     [--scale F] [--dir PATH] [--query Q1..Q22]
@@ -116,7 +117,12 @@ pub const SelectBenchConfig = struct {
     rows: usize = 5000,
     queries: usize = 1000,
     threads: usize = 1,
-    seconds: u64 = 0, // if > 0, run timed multi-worker point-read benchmark (small_rows 256B schema)
+    seconds: u64 = 0, // if > 0, run timed multi-worker point-read benchmark
+    warmup_seconds: u64 = 2,
+    keys_per_query: usize = 1,
+    row_bytes: usize = 256,
+    kv_mode: bool = false, // int64:int64 mapping table (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)
+    zipf_theta: f64 = 0.0, // 0 = uniform random, >0 (e.g. 0.99) = YCSB Scrambled Zipfian
     cache_bytes: ?usize = null,
     reuse_results: bool = false,
     dir: ?[]const u8 = null,
@@ -157,6 +163,20 @@ pub fn runSelectBench(allocator: std.mem.Allocator, io: Io, args: []const []cons
         } else if (std.mem.eql(u8, args[i], "--seconds") and i + 1 < args.len) {
             i += 1;
             cfg.seconds = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--warmup") and i + 1 < args.len) {
+            i += 1;
+            cfg.warmup_seconds = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--keys-per-query") and i + 1 < args.len) {
+            i += 1;
+            cfg.keys_per_query = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--row-bytes") and i + 1 < args.len) {
+            i += 1;
+            cfg.row_bytes = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--kv")) {
+            cfg.kv_mode = true;
+        } else if (std.mem.eql(u8, args[i], "--zipf") and i + 1 < args.len) {
+            i += 1;
+            cfg.zipf_theta = try std.fmt.parseFloat(f64, args[i]);
         } else if (std.mem.eql(u8, args[i], "--cache-bytes") and i + 1 < args.len) {
             i += 1;
             cfg.cache_bytes = try parseByteSize(args[i]);
@@ -193,18 +213,149 @@ pub fn runSelectBench(allocator: std.mem.Allocator, io: Io, args: []const []cons
     try execSelectBench(allocator, io, cfg, true);
 }
 
+/// YCSB-standard Gray (1994) Scrambled Zipfian key generator over `[1 .. n]`.
+/// Hot keys are scattered bijectively across the entire key space via a coprime multiplier.
+const ScrambledZipfian = struct {
+    n: u64,
+    theta: f64,
+    zeta_n: f64,
+    alpha: f64,
+    eta: f64,
+    half_pow_theta: f64,
+    scramble_mult: u64,
+
+    fn gcd(a_in: u64, b_in: u64) u64 {
+        var a = a_in;
+        var b = b_in;
+        while (b != 0) {
+            const t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    }
+
+    fn init(n: u64, theta: f64) ScrambledZipfian {
+        const nf: f64 = @floatFromInt(@max(2, n));
+        // Accurate zeta(n, theta) via exact prefix sum + integral tail approximation (12+ digits accurate!)
+        const exact_limit: u64 = @min(n, 20000);
+        var zeta_n: f64 = 0.0;
+        var i: u64 = 1;
+        while (i <= exact_limit) : (i += 1) {
+            zeta_n += std.math.pow(f64, 1.0 / @as(f64, @floatFromInt(i)), theta);
+        }
+        if (n > exact_limit) {
+            const one_minus_s = 1.0 - theta;
+            const a = @as(f64, @floatFromInt(exact_limit)) + 0.5;
+            const b = nf + 0.5;
+            if (@abs(one_minus_s) < 1e-9) {
+                zeta_n += @log(b / a);
+            } else {
+                zeta_n += (std.math.pow(f64, b, one_minus_s) - std.math.pow(f64, a, one_minus_s)) / one_minus_s;
+            }
+        }
+        const half_pow = std.math.pow(f64, 0.5, theta);
+        const zeta_2 = 1.0 + half_pow;
+        const alpha = 1.0 / (1.0 - theta);
+        const eta = (1.0 - std.math.pow(f64, 2.0 / nf, 1.0 - theta)) / (1.0 - zeta_2 / zeta_n);
+
+        // Pick a large coprime multiplier so rank -> key is a 100% bijection over [1..n].
+        // When n <= 2^32, keep multiplier < 2^32 so (rank * mult) % n uses native 64-bit hardware math!
+        var mult: u64 = if (n <= 0xFFFF_FFFF) 0x9e3779b1 else 0x517cc1b727220a95;
+        while (gcd(mult, @max(1, n)) != 1) : (mult += 2) {}
+
+        return .{
+            .n = @max(1, n),
+            .theta = theta,
+            .zeta_n = zeta_n,
+            .alpha = alpha,
+            .eta = eta,
+            .half_pow_theta = half_pow,
+            .scramble_mult = mult,
+        };
+    }
+
+    /// Fast IEEE-754 `pow(x, alpha)` for `x in (0, 1]` (~3 ns, accurate to <1e-6, zero libm calls).
+    inline fn fastPowUnit(x: f64, alpha: f64) f64 {
+        if (x <= 0.0) return 0.0;
+        const bits: u64 = @bitCast(x);
+        var exp_i: i64 = @as(i64, @intCast((bits >> 52) & 0x7ff)) - 1023;
+        var m: f64 = @bitCast((bits & 0x000f_ffff_ffff_ffff) | (@as(u64, 1023) << 52));
+        if (m >= 1.4142135623730951) {
+            m *= 0.5;
+            exp_i += 1;
+        }
+        const s = (m - 1.0) / (m + 1.0);
+        const s2 = s * s;
+        const ln_m = 2.0 * s * (1.0 + s2 * (0.3333333333333333 + s2 * (0.2 + s2 * 0.14285714285714285)));
+        const log2_x = @as(f64, @floatFromInt(exp_i)) + ln_m * 1.4426950408889634;
+        const z = log2_x * alpha;
+        if (z < -60.0) return 0.0;
+        if (z >= 0.0) return 1.0;
+        const kf = @floor(z);
+        const f = z - kf;
+        const pow2_f = 1.0 + f * (0.6931471805599453 + f * (0.2402265069591007 + f * (0.05550410866482158 + f * (0.009618129107628477 + f * 0.0013333558146428443))));
+        const ki: i64 = @intFromFloat(kf);
+        const pow2_k: f64 = @bitCast(@as(u64, @intCast(ki + 1023)) << 52);
+        return pow2_k * pow2_f;
+    }
+
+    inline fn nextId(self: *const ScrambledZipfian, rnd: std.Random) i64 {
+        const u = rnd.float(f64);
+        const uz = u * self.zeta_n;
+        var rank: u64 = 0;
+        if (uz < 1.0) {
+            rank = 0;
+        } else if (uz < 1.0 + self.half_pow_theta) {
+            rank = 1;
+        } else {
+            const raw = @as(f64, @floatFromInt(self.n)) * fastPowUnit(self.eta * u - self.eta + 1.0, self.alpha);
+            const r_u64: u64 = @intFromFloat(@max(0.0, raw));
+            rank = @min(self.n - 1, r_u64);
+        }
+        const scrambled: u64 = if (self.n <= 0xFFFF_FFFF)
+            (rank * self.scramble_mult) % self.n
+        else
+            @intCast((@as(u128, rank) * @as(u128, self.scramble_mult)) % @as(u128, self.n));
+        return @intCast(scrambled + 1);
+    }
+};
+
 const PointReadWorkerCtx = struct {
     db: *Database,
     io: Io,
     tid: usize,
     rows: usize,
+    keys_per_query: usize,
+    kv_mode: bool,
+    zipf: ?ScrambledZipfian,
+    payload_bytes: usize,
     reuse_results: bool,
     warmup_done: *std.atomic.Value(bool),
     stop_flag: *std.atomic.Value(bool),
     queries: u64 = 0,
+    rows_read: u64 = 0,
     lats: std.ArrayList(u64) = .empty,
     err: ?anyerror = null,
 };
+
+fn fillIncompressiblePayload(buf: []u8, row_id: i64) void {
+    var x: u64 = @as(u64, @bitCast(row_id)) *% 0x9e3779b97f4a7c15 +% 0xbf58476d1ce4e5b9;
+    var off: usize = 0;
+    while (off + 8 <= buf.len) : (off += 8) {
+        x ^= x >> 30;
+        x *%= 0xbf58476d1ce4e5b9;
+        x ^= x >> 27;
+        x *%= 0x94d049bb133111eb;
+        x ^= x >> 31;
+        std.mem.writeInt(u64, buf[off..][0..8], x, .little);
+    }
+    while (off < buf.len) : (off += 1) {
+        buf[off] = @truncate(x);
+        x >>= 8;
+    }
+    if (buf.len >= 8) std.mem.writeInt(i64, buf[0..8], row_id, .little);
+}
 
 fn pointReadWorkerFn(ctx: *PointReadWorkerCtx) void {
     const sess = ctx.db.newSession(.native) catch |e| {
@@ -213,7 +364,44 @@ fn pointReadWorkerFn(ctx: *PointReadWorkerCtx) void {
     };
     defer sess.close();
 
-    const stmt = sess.prepare("SELECT id, v, payload FROM small_rows WHERE id = ?") catch |e| {
+    const kpq = @max(1, ctx.keys_per_query);
+    var sql_buf: std.ArrayList(u8) = .empty;
+    defer sql_buf.deinit(ctx.db.allocator);
+    const select_prefix: []const u8 = if (ctx.kv_mode)
+        "SELECT id, v FROM kv_map WHERE id "
+    else
+        "SELECT id, v, payload FROM small_rows WHERE id ";
+    sql_buf.appendSlice(ctx.db.allocator, select_prefix) catch |e| {
+        ctx.err = e;
+        return;
+    };
+    if (kpq == 1) {
+        sql_buf.appendSlice(ctx.db.allocator, "= ?") catch |e| {
+            ctx.err = e;
+            return;
+        };
+    } else {
+        sql_buf.appendSlice(ctx.db.allocator, "IN (") catch |e| {
+            ctx.err = e;
+            return;
+        };
+        for (0..kpq) |k| {
+            if (k > 0) sql_buf.appendSlice(ctx.db.allocator, ",") catch |e| {
+                ctx.err = e;
+                return;
+            };
+            sql_buf.append(ctx.db.allocator, '?') catch |e| {
+                ctx.err = e;
+                return;
+            };
+        }
+        sql_buf.append(ctx.db.allocator, ')') catch |e| {
+            ctx.err = e;
+            return;
+        };
+    }
+
+    const stmt = sess.prepare(sql_buf.items) catch |e| {
         ctx.err = e;
         return;
     };
@@ -222,44 +410,117 @@ fn pointReadWorkerFn(ctx: *PointReadWorkerCtx) void {
     var prng = std.Random.DefaultPrng.init(@as(u64, ctx.tid) *% 0x9e3779b97f4a7c15 +% 1337);
     const rnd = prng.random();
     const max_id: usize = @max(1, ctx.rows);
+    const ncols: usize = if (ctx.kv_mode) 2 else 3;
 
     var out_row = [_]Value{ .null_val, .null_val, .null_val };
     defer for (&out_row) |*v| v.deinit(ctx.db.allocator);
 
+    // Pre-allocated reusable row grid for `--reuse-results` multi-key queries (0 malloc/free per query!)
+    const out_rows_storage: [][3]Value = if (kpq > 1 and ctx.reuse_results)
+        ctx.db.allocator.alloc([3]Value, kpq) catch |e| {
+            ctx.err = e;
+            return;
+        }
+    else
+        &.{};
+    defer {
+        for (out_rows_storage) |*r| for (r) |*v| v.deinit(ctx.db.allocator);
+        if (out_rows_storage.len > 0) ctx.db.allocator.free(out_rows_storage);
+    }
+    const out_rows_slices: [][]Value = if (kpq > 1 and ctx.reuse_results)
+        ctx.db.allocator.alloc([]Value, kpq) catch |e| {
+            ctx.err = e;
+            return;
+        }
+    else
+        &.{};
+    defer if (out_rows_slices.len > 0) ctx.db.allocator.free(out_rows_slices);
+    for (out_rows_storage, 0..) |*r, ri| {
+        r.* = .{ .null_val, .null_val, .null_val };
+        out_rows_slices[ri] = r[0..ncols];
+    }
+
+    const params_buf = ctx.db.allocator.alloc(Value, kpq) catch |e| {
+        ctx.err = e;
+        return;
+    };
+    defer ctx.db.allocator.free(params_buf);
+
     var local_q: u64 = 0;
+    var local_rows: u64 = 0;
     var sample_ctr: u64 = 0;
     while (!ctx.stop_flag.load(.acquire)) {
-        const id: i64 = @intCast(rnd.intRangeAtMost(usize, 1, max_id));
-        const expected_v: i64 = id *% 37 +% 11;
-        const param = [_]Value{.{ .integer = id }};
-
         const measuring = ctx.warmup_done.load(.acquire);
-        const take_sample = measuring and ((sample_ctr & 63) == 0) and ctx.lats.items.len < 65536;
+        const take_sample = measuring and ((sample_ctr & 15) == 0) and ctx.lats.items.len < 65536;
         const qt0: i128 = if (take_sample) Io.Clock.awake.now(ctx.io).nanoseconds else 0;
 
-        if (ctx.reuse_results) {
-            const found = stmt.queryRowInto(&param, &out_row) catch |e| {
-                ctx.err = e;
-                return;
-            };
-            if (!found or out_row[0] != .integer or out_row[0].integer != id or out_row[1] != .integer or out_row[1].integer != expected_v or out_row[2] != .blob or out_row[2].blob.len != 240) {
-                ctx.err = error.DataMismatch;
-                return;
+        if (kpq == 1) {
+            const id: i64 = if (ctx.zipf) |*z| z.nextId(rnd) else @intCast(rnd.intRangeAtMost(usize, 1, max_id));
+            const expected_v: i64 = id *% 37 +% 11;
+            const param = [_]Value{.{ .integer = id }};
+
+            if (ctx.reuse_results) {
+                const found = stmt.queryRowInto(&param, out_row[0..ncols]) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                if (!found or out_row[0] != .integer or out_row[0].integer != id or out_row[1] != .integer or out_row[1].integer != expected_v or (!ctx.kv_mode and (out_row[2] != .blob or out_row[2].blob.len != ctx.payload_bytes))) {
+                    ctx.err = error.DataMismatch;
+                    return;
+                }
+            } else {
+                var res = stmt.exec(&param) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                defer res.deinit();
+                if (res.rows.items.len != 1) {
+                    ctx.err = error.DataMismatch;
+                    return;
+                }
+                const r = res.rows.items[0];
+                if (r[0] != .integer or r[0].integer != id or r[1] != .integer or r[1].integer != expected_v or (!ctx.kv_mode and (r[2] != .blob or r[2].blob.len != ctx.payload_bytes))) {
+                    ctx.err = error.DataMismatch;
+                    return;
+                }
             }
+            if (measuring) local_rows += 1;
         } else {
-            var res = stmt.exec(&param) catch |e| {
-                ctx.err = e;
-                return;
-            };
-            defer res.deinit();
-            if (res.rows.items.len != 1) {
-                ctx.err = error.DataMismatch;
-                return;
+            for (0..kpq) |k| {
+                const id: i64 = if (ctx.zipf) |*z| z.nextId(rnd) else @intCast(rnd.intRangeAtMost(usize, 1, max_id));
+                params_buf[k] = .{ .integer = id };
             }
-            const r = res.rows.items[0];
-            if (r[0] != .integer or r[0].integer != id or r[1] != .integer or r[1].integer != expected_v or r[2] != .blob or r[2].blob.len != 240) {
-                ctx.err = error.DataMismatch;
-                return;
+            if (ctx.reuse_results) {
+                const got_n = stmt.queryRowsInto(params_buf, out_rows_slices) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                if (got_n == 0 or got_n > kpq) {
+                    ctx.err = error.DataMismatch;
+                    return;
+                }
+                const r0 = out_rows_slices[0];
+                if (r0[0] != .integer or r0[1] != .integer or r0[1].integer != r0[0].integer *% 37 +% 11 or (!ctx.kv_mode and (r0[2] != .blob or r0[2].blob.len != ctx.payload_bytes))) {
+                    ctx.err = error.DataMismatch;
+                    return;
+                }
+                if (measuring) local_rows += got_n;
+            } else {
+                var res = stmt.exec(params_buf) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                defer res.deinit();
+                if (res.rows.items.len == 0 or res.rows.items.len > kpq) {
+                    ctx.err = error.DataMismatch;
+                    return;
+                }
+                const r0 = res.rows.items[0];
+                if (r0[0] != .integer or r0[1] != .integer or r0[1].integer != r0[0].integer *% 37 +% 11 or (!ctx.kv_mode and (r0[2] != .blob or r0[2].blob.len != ctx.payload_bytes))) {
+                    ctx.err = error.DataMismatch;
+                    return;
+                }
+                if (measuring) local_rows += res.rows.items.len;
             }
         }
 
@@ -273,9 +534,10 @@ fn pointReadWorkerFn(ctx: *PointReadWorkerCtx) void {
         }
     }
     ctx.queries = local_q;
+    ctx.rows_read = local_rows;
 }
 
-/// Multi-worker embedded point-read benchmark matching slopdb's `select-bench` 256-byte row fixture.
+/// Multi-worker embedded point-read & multi-key (`IN (...)`) benchmark with persistent DB reuse.
 pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: SelectBenchConfig, verbose: bool) !void {
     const owned_dir: ?[]u8 = if (cfg.dir == null) try makeTempDirPath(allocator, io, "selectbench_mt") else null;
     defer if (owned_dir) |od| {
@@ -283,47 +545,248 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
         allocator.free(od);
     };
     const dir_path = cfg.dir orelse owned_dir.?;
+    const payload_bytes: usize = if (cfg.row_bytes > 16) cfg.row_bytes - 16 else 240;
 
-    var opts = lsm_mod.Options{ .disable_wal_sync = true };
+    // 1. Check whether `dir_path` already contains the seeded table with `cfg.rows` rows
+    var need_seed = true;
+    if (cfg.dir != null) {
+        if (Database.open(allocator, io, dir_path, .{
+            .disable_wal_sync = true,
+            .create_if_not_exist = false,
+            .block_cache_size = 8 * 1024 * 1024,
+        })) |check_db| {
+            defer check_db.close() catch {};
+            const cs = try check_db.newSession(.native);
+            defer cs.close();
+            if (cfg.kv_mode) {
+                if (cs.exec("SELECT id, v FROM kv_map WHERE id = ?", &.{.{ .integer = @intCast(cfg.rows) }})) |cr_val| {
+                    var cr = cr_val;
+                    defer cr.deinit();
+                    if (cr.rows.items.len == 1 and cr.rows.items[0][0] == .integer) {
+                        need_seed = false;
+                    }
+                } else |_| {}
+            } else {
+                if (cs.exec("SELECT id, payload FROM small_rows WHERE id = ?", &.{.{ .integer = @intCast(cfg.rows) }})) |cr_val| {
+                    var cr = cr_val;
+                    defer cr.deinit();
+                    if (cr.rows.items.len == 1 and cr.rows.items[0][1] == .blob and cr.rows.items[0][1].blob.len == payload_bytes) {
+                        need_seed = false;
+                    }
+                } else |_| {}
+            }
+        } else |_| {}
+    }
+
+    // 2. One-time fast sequential load (parallel SSTable builder for large `--kv` datasets!)
+    if (need_seed) {
+        var load_opts = lsm_mod.Options{
+            .disable_wal = true,
+            .disable_wal_sync = true,
+            .write_buffer_size = 128 * 1024 * 1024,
+            .base_level_size_mb = 128,
+            .block_cache_size = 32 * 1024 * 1024,
+            .compression_type = .none,
+            .l0_compression_type = .none,
+        };
+        if (cfg.rows < 500_000) {
+            load_opts.write_buffer_size = 8 * 1024 * 1024;
+            load_opts.base_level_size_mb = 10;
+        }
+        const load_db = try Database.open(allocator, io, dir_path, load_opts);
+        defer load_db.close() catch {};
+
+        const load_t0 = Io.Clock.awake.now(io).nanoseconds;
+        if (cfg.kv_mode) {
+            const sess = try load_db.newSession(.native);
+            defer sess.close();
+            var r = try sess.exec("CREATE TABLE IF NOT EXISTS kv_map (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)", &.{});
+            r.deinit();
+            try load_db.lsm.flush();
+
+            const tbl = load_db.catalog.getTable("kv_map") orelse return error.TableNotFound;
+            const row_prefix = tbl.rowPrefix();
+            const seq = load_db.lsm.currentSequence() + 1;
+
+            const num_ssts: usize = @min(@max(1, cfg.rows / 3_500_000), 80);
+            const file_nums = try allocator.alloc(u64, num_ssts);
+            defer allocator.free(file_nums);
+            for (file_nums) |*fn_slot| fn_slot.* = try load_db.lsm.allocFileNumPublic();
+
+            const infos = try allocator.alloc(sstable_mod.WrittenTableInfo, num_ssts);
+            defer {
+                for (infos) |*inf| inf.deinit(allocator);
+                allocator.free(infos);
+            }
+
+            var next_sst = std.atomic.Value(usize).init(0);
+            const KvBuildCtx = struct {
+                allocator: std.mem.Allocator,
+                io: Io,
+                dir: Io.Dir,
+                page_size: usize,
+                row_prefix: [11]u8,
+                seq: u64,
+                total_rows: usize,
+                num_ssts: usize,
+                file_nums: []const u64,
+                infos: []sstable_mod.WrittenTableInfo,
+                next_sst: *std.atomic.Value(usize),
+                err: ?anyerror = null,
+
+                fn run(c: *@This()) void {
+                    while (true) {
+                        const idx = c.next_sst.fetchAdd(1, .monotonic);
+                        if (idx >= c.num_ssts) return;
+                        const start_id: usize = (idx * c.total_rows) / c.num_ssts + 1;
+                        const end_id: usize = ((idx + 1) * c.total_rows) / c.num_ssts;
+                        var writer = sstable_mod.SSTableWriter.create(
+                            c.allocator,
+                            c.io,
+                            c.dir,
+                            c.file_nums[idx],
+                            c.page_size,
+                            .none,
+                            10,
+                        ) catch |e| {
+                            c.err = e;
+                            return;
+                        };
+                        defer writer.deinit();
+
+                        var key_buf: [20]u8 = undefined;
+                        @memcpy(key_buf[0..11], &c.row_prefix);
+                        key_buf[11] = 0x01;
+                        var val_buf: [18]u8 = undefined;
+                        val_buf[0] = 1; // BinType.int64
+                        val_buf[9] = 1; // BinType.int64
+
+                        var id_u: usize = start_id;
+                        while (id_u <= end_id) : (id_u += 1) {
+                            const id: i64 = @intCast(id_u);
+                            const v: i64 = id *% 37 +% 11;
+                            const enc_u: u64 = @as(u64, @bitCast(id)) ^ (@as(u64, 1) << 63);
+                            std.mem.writeInt(u64, key_buf[12..20], enc_u, .big);
+                            std.mem.writeInt(i64, val_buf[1..9], id, .little);
+                            std.mem.writeInt(i64, val_buf[10..18], v, .little);
+                            writer.add(.{ .user_key = &key_buf, .seq = c.seq, .op_type = .value }, &val_buf) catch |e| {
+                                c.err = e;
+                                return;
+                            };
+                        }
+                        c.infos[idx] = writer.finish(false) catch |e| {
+                            c.err = e;
+                            return;
+                        };
+                    }
+                }
+            };
+
+            const builders = @min(@max(1, cfg.threads), num_ssts);
+            const bctxs = try allocator.alloc(KvBuildCtx, builders);
+            defer allocator.free(bctxs);
+            const bthreads = try allocator.alloc(std.Thread, builders);
+            defer allocator.free(bthreads);
+            for (0..builders) |bi| {
+                bctxs[bi] = .{
+                    .allocator = allocator,
+                    .io = io,
+                    .dir = load_db.lsm.dir,
+                    .page_size = load_db.lsm.effective_page_size,
+                    .row_prefix = row_prefix,
+                    .seq = seq,
+                    .total_rows = cfg.rows,
+                    .num_ssts = num_ssts,
+                    .file_nums = file_nums,
+                    .infos = infos,
+                    .next_sst = &next_sst,
+                };
+                bthreads[bi] = try std.Thread.spawn(.{}, KvBuildCtx.run, .{&bctxs[bi]});
+            }
+            for (bthreads) |th| th.join();
+            for (bctxs) |bc| if (bc.err) |e| return e;
+
+            try load_db.lsm.ingestDisjointSstables(1, infos, seq);
+            const load_ms = @as(f64, @floatFromInt(Io.Clock.awake.now(io).nanoseconds - load_t0)) / 1_000_000.0;
+            if (verbose) printOut(allocator, "selectbench: bulk-loaded {d} int64:int64 rows across {d} SSTables in {d:.2} ms ({d:.0} rows/s)\n", .{
+                cfg.rows,
+                num_ssts,
+                load_ms,
+                @as(f64, @floatFromInt(cfg.rows)) / @max(0.001, load_ms / 1000.0),
+            });
+        } else {
+            const sess = try load_db.newSession(.native);
+            defer sess.close();
+            var r = try sess.exec("CREATE TABLE IF NOT EXISTS small_rows (id BIGINT PRIMARY KEY, v BIGINT NOT NULL, payload BLOB NOT NULL)", &.{});
+            r.deinit();
+
+            const ins = try sess.prepare("INSERT INTO small_rows VALUES (?, ?, ?)");
+            defer ins.close();
+
+            const payload = try allocator.alloc(u8, payload_bytes);
+            defer allocator.free(payload);
+
+            var loaded: usize = 0;
+            while (loaded < cfg.rows) {
+                const chunk = @min(@as(usize, 2000), cfg.rows - loaded);
+                try sess.begin(.{});
+                for (0..chunk) |j| {
+                    const id: i64 = @intCast(loaded + j + 1);
+                    fillIncompressiblePayload(payload, id);
+                    const params = [_]Value{
+                        .{ .integer = id },
+                        .{ .integer = id *% 37 +% 11 },
+                        .{ .blob = payload },
+                    };
+                    var ir = try ins.exec(&params);
+                    ir.deinit();
+                }
+                try sess.commit(.default);
+                loaded += chunk;
+                if (verbose and cfg.rows >= 1_000_000 and (loaded % 2_000_000 == 0 or loaded == cfg.rows)) {
+                    const s_el = @as(f64, @floatFromInt(Io.Clock.awake.now(io).nanoseconds - load_t0)) / 1e9;
+                    printOut(allocator, "selectbench: loaded {d}/{d} rows ({d:.1}s, {d:.0} rows/s)\n", .{ loaded, cfg.rows, s_el, @as(f64, @floatFromInt(loaded)) / @max(0.001, s_el) });
+                }
+            }
+            try load_db.lsm.flush();
+            const load_ms = @as(f64, @floatFromInt(Io.Clock.awake.now(io).nanoseconds - load_t0)) / 1_000_000.0;
+            if (verbose) printOut(allocator, "selectbench: loaded {d} rows ({d}B logical, flushed to SST) in {d:.2} ms\n", .{ cfg.rows, cfg.row_bytes, load_ms });
+        }
+    } else if (verbose) {
+        if (cfg.kv_mode) {
+            printOut(allocator, "selectbench: reusing existing int64:int64 DB at {s} ({d} rows)\n", .{ dir_path, cfg.rows });
+        } else {
+            printOut(allocator, "selectbench: reusing existing DB at {s} ({d} rows, {d}B logical)\n", .{ dir_path, cfg.rows, cfg.row_bytes });
+        }
+    }
+
+    // 3. Reopen cleanly with the exact requested block cache size!
+    var opts = lsm_mod.Options{
+        .disable_wal_sync = true,
+        .max_seek_compaction = 0, // pure read benchmark: don't mutate SSTables mid-measurement
+    };
     if (cfg.mmap_cache) opts.block_cache_memory = .mmap;
     if (cfg.cache_bytes) |cb| opts.block_cache_size = cb;
 
+    const open_t0 = Io.Clock.awake.now(io).nanoseconds;
     const db = try Database.open(allocator, io, dir_path, opts);
     defer db.close() catch {};
+    const open_ms = @as(f64, @floatFromInt(Io.Clock.awake.now(io).nanoseconds - open_t0)) / 1_000_000.0;
 
-    // Seed 256-byte logical rows (BIGINT id + BIGINT v + 240-byte BLOB)
-    {
-        const sess = try db.newSession(.native);
-        defer sess.close();
-        var r = try sess.exec("CREATE TABLE IF NOT EXISTS small_rows (id BIGINT PRIMARY KEY, v BIGINT NOT NULL, payload BLOB NOT NULL)", &.{});
-        r.deinit();
-
-        const ins = try sess.prepare("INSERT INTO small_rows VALUES (?, ?, ?)");
-        defer ins.close();
-
-        var payload: [240]u8 = @splat(0x5a);
-        const load_t0 = Io.Clock.awake.now(io).nanoseconds;
-        var loaded: usize = 0;
-        while (loaded < cfg.rows) {
-            const chunk = @min(@as(usize, 2000), cfg.rows - loaded);
-            try sess.begin(.{});
-            for (0..chunk) |j| {
-                const id: i64 = @intCast(loaded + j + 1);
-                std.mem.writeInt(i64, payload[0..8], id, .little);
-                const params = [_]Value{
-                    .{ .integer = id },
-                    .{ .integer = id *% 37 +% 11 },
-                    .{ .blob = &payload },
-                };
-                var ir = try ins.exec(&params);
-                ir.deinit();
-            }
-            try sess.commit(.default);
-            loaded += chunk;
-        }
-        try db.lsm.flush();
-        const load_ms = @as(f64, @floatFromInt(Io.Clock.awake.now(io).nanoseconds - load_t0)) / 1_000_000.0;
-        if (verbose) printOut(allocator, "selectbench: loaded {d} rows (256B logical, flushed to SST) in {d:.2} ms\n", .{ cfg.rows, load_ms });
+    const st_before = db.lsm.stats();
+    var total_sst_bytes: u64 = 0;
+    var total_sst_files: usize = 0;
+    for (st_before.levels) |lv| {
+        total_sst_bytes += lv.total_size;
+        total_sst_files += lv.file_count;
+    }
+    if (verbose) {
+        printOut(allocator, "selectbench: opened DB in {d:.1} ms ({d} SSTables, {d:.2} GB on disk, cache={d:.1} MB)\n", .{
+            open_ms,
+            total_sst_files,
+            @as(f64, @floatFromInt(total_sst_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(opts.block_cache_size)) / (1024.0 * 1024.0),
+        });
     }
 
     const nthreads = @max(1, cfg.threads);
@@ -340,12 +803,17 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
     const handles = try allocator.alloc(std.Thread, nthreads);
     defer allocator.free(handles);
 
+    const zipf_opt: ?ScrambledZipfian = if (cfg.zipf_theta > 0.0) ScrambledZipfian.init(cfg.rows, cfg.zipf_theta) else null;
     for (0..nthreads) |t| {
         ctxs[t] = .{
             .db = db,
             .io = io,
             .tid = t,
             .rows = cfg.rows,
+            .keys_per_query = cfg.keys_per_query,
+            .kv_mode = cfg.kv_mode,
+            .zipf = zipf_opt,
+            .payload_bytes = payload_bytes,
             .reuse_results = cfg.reuse_results,
             .warmup_done = &warmup_done,
             .stop_flag = &stop_flag,
@@ -353,7 +821,9 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
         handles[t] = try std.Thread.spawn(.{}, pointReadWorkerFn, .{&ctxs[t]});
     }
 
-    io.sleep(.fromMilliseconds(1000), .awake) catch {};
+    io.sleep(.fromMilliseconds(@intCast(@max(1, cfg.warmup_seconds) * 1000)), .awake) catch {};
+    const hits_start = db.lsm.block_cache.totalHits();
+    const misses_start = db.lsm.block_cache.totalMisses();
     const t0 = Io.Clock.awake.now(io).nanoseconds;
     warmup_done.store(true, .release);
     io.sleep(.fromMilliseconds(@intCast(measure_s * 1000)), .awake) catch {};
@@ -363,26 +833,40 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
     for (handles) |h| h.join();
     for (ctxs) |c| if (c.err) |e| return e;
 
+    const hits_delta = db.lsm.block_cache.totalHits() - hits_start;
+    const misses_delta = db.lsm.block_cache.totalMisses() - misses_start;
+    const total_bc = hits_delta + misses_delta;
+    const hit_pct = if (total_bc > 0) (@as(f64, @floatFromInt(hits_delta)) * 100.0 / @as(f64, @floatFromInt(total_bc))) else 0.0;
+    const cache_used_mb = @as(f64, @floatFromInt(db.lsm.block_cache.total_bytes.load(.monotonic))) / (1024.0 * 1024.0);
+
     var total_q: u64 = 0;
+    var total_rows: u64 = 0;
     var all_lats: std.ArrayList(u64) = .empty;
     defer all_lats.deinit(allocator);
     for (ctxs) |c| {
         total_q += c.queries;
+        total_rows += c.rows_read;
         try all_lats.appendSlice(allocator, c.lats.items);
     }
     sortNs(all_lats.items);
     const elapsed_s = @as(f64, @floatFromInt(@max(1, t1 - t0))) / 1e9;
     const qps = @as(f64, @floatFromInt(total_q)) / elapsed_s;
+    const rps = @as(f64, @floatFromInt(total_rows)) / elapsed_s;
     if (verbose) {
-        printOut(allocator, "selectbench ({d} threads, {s}, {d:.2}s): {d} queries -> {d:.0} QPS | p50={d:.2}us p95={d:.2}us p99={d:.2}us\n", .{
+        printOut(allocator, "selectbench ({d}t, {d} keys/query, {d:.2}s): {d} queries -> {d:.0} QPS ({d:.0} keys/s) | p50={d:.1}us p95={d:.1}us p99={d:.1}us | cache={d:.1}MB hit={d:.1}% ({d} hits / {d} misses)\n", .{
             nthreads,
-            if (cfg.reuse_results) "queryRowInto" else "exec",
+            @max(1, cfg.keys_per_query),
             elapsed_s,
             total_q,
             qps,
+            rps,
             pct(all_lats.items, 0.50),
             pct(all_lats.items, 0.95),
             pct(all_lats.items, 0.99),
+            cache_used_mb,
+            hit_pct,
+            hits_delta,
+            misses_delta,
         });
     }
 }

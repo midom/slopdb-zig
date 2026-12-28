@@ -18,6 +18,7 @@ pub const FileMeta = struct {
     max_seq: u64 = 0,
     has_range_deletes: bool = false,
     seeks: usize = 0,
+    reader_ptr: ?*anyopaque = null, // non-owning cached *SSTableReader (lifetime owned by LSMTree.readers)
 
     pub fn clone(self: FileMeta, allocator: std.mem.Allocator) !FileMeta {
         var sm = try key_mod.OwnedInternalKey.cloneFrom(allocator, self.smallest.asView());
@@ -31,6 +32,7 @@ pub const FileMeta = struct {
             .max_seq = self.max_seq,
             .has_range_deletes = self.has_range_deletes,
             .seeks = self.seeks,
+            .reader_ptr = self.reader_ptr,
         };
     }
 
