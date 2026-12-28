@@ -514,11 +514,20 @@ fn pointReadWorkerFn(ctx: *PointReadWorkerCtx) void {
                         ctx.err = error.DataMismatch;
                         return;
                     }
-                    const r0 = out_rows_slices[0];
-                    if (r0[0] != .integer or r0[1] != .integer or r0[1].integer != r0[0].integer *% 37 +% 11 or (!ctx.kv_mode and (r0[2] != .blob or r0[2].blob.len != ctx.payload_bytes))) {
+                    if (ctx.zipf == null and kpq >= 10 and got_n + 4 < kpq) {
                         ctx.err = error.DataMismatch;
                         return;
                     }
+                    var sum_ids: i64 = 0;
+                    const max_id_i64: i64 = @intCast(max_id);
+                    for (out_rows_slices[0..got_n]) |r| {
+                        if (r[0] != .integer or r[0].integer < 1 or r[0].integer > max_id_i64 or r[1] != .integer or r[1].integer != r[0].integer *% 37 +% 11 or (!ctx.kv_mode and (r[2] != .blob or r[2].blob.len != ctx.payload_bytes))) {
+                            ctx.err = error.DataMismatch;
+                            return;
+                        }
+                        sum_ids +%= r[0].integer;
+                    }
+                    std.mem.doNotOptimizeAway(sum_ids);
                     if (measuring) local_rows += got_n;
                 } else {
                     var res = stmt.exec(params_buf) catch |e| {

@@ -2083,3 +2083,173 @@ test "Direct prepared INSERT/UPDATE/DELETE fast paths, concurrent duplicate PK l
     const rep = try db.checkIntegrity();
     try std.testing.expectEqual(@as(u64, 23), rep.rows_checked);
 }
+
+test "generalized ZFB2 var-values, VARCHAR PK IN/point reads, and live parallel writes with readers" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "/tmp/zlopdb_generalized_cache_test";
+    Io.Dir.cwd().deleteTree(io, path) catch {};
+    defer Io.Dir.cwd().deleteTree(io, path) catch {};
+
+    const db = try Database.open(gpa, io, path, .{ .disable_wal_sync = true });
+    defer db.close() catch {};
+
+    const s = try db.newSession(.native);
+    defer s.close();
+
+    // 1. Integer PK + variable-length TEXT values (ZFB2 + mixed seqs)
+    {
+        var cr1 = try s.exec("CREATE TABLE varvals (id BIGINT PRIMARY KEY, body TEXT NOT NULL)", &.{});
+        cr1.deinit();
+    }
+    const ins_vv = try s.prepare("INSERT INTO varvals VALUES (?, ?)");
+    defer ins_vv.close();
+    var body_buf: [200]u8 = undefined;
+    for (1..101) |i| {
+        const len = 8 + (i % 120);
+        @memset(body_buf[0..len], @intCast('A' + (i % 26)));
+        var r = try ins_vv.exec(&.{ .{ .integer = @intCast(i) }, .{ .text = body_buf[0..len] } });
+        r.deinit();
+    }
+    try db.lsm.flush();
+
+    // 2. Variable-length VARCHAR PKs (multiVisitSortedVarKeysWithSlot + visitPoint20BWithSlot)
+    {
+        var cr2 = try s.exec("CREATE TABLE varkeys (k VARCHAR(64) PRIMARY KEY, v BIGINT NOT NULL)", &.{});
+        cr2.deinit();
+    }
+    const ins_vk = try s.prepare("INSERT INTO varkeys VALUES (?, ?)");
+    defer ins_vk.close();
+    var kbuf: [32]u8 = undefined;
+    for (1..101) |i| {
+        const ks = try std.fmt.bufPrint(&kbuf, "user:{d:0>4}:key", .{i});
+        var r = try ins_vk.exec(&.{ .{ .text = ks }, .{ .integer = @intCast(i * 10) } });
+        r.deinit();
+    }
+    try db.lsm.flush();
+
+    // Verify VARCHAR PK IN (...) + queryRowsInto + queryRowInto
+    const q_vk_in = try s.prepare("SELECT k, v FROM varkeys WHERE k IN (?, ?, ?, ?)");
+    defer q_vk_in.close();
+    var out_storage: [4][2]Value = @splat(.{ .null_val, .null_val });
+    defer for (&out_storage) |*row| for (row) |*v| v.deinit(gpa);
+    var out_slices: [4][]Value = undefined;
+    for (&out_storage, 0..) |*row, ri| out_slices[ri] = row[0..2];
+    const got_vk = try q_vk_in.queryRowsInto(&.{
+        .{ .text = @constCast("user:0090:key") },
+        .{ .text = @constCast("user:0005:key") },
+        .{ .text = @constCast("user:0005:key") }, // duplicate
+        .{ .text = @constCast("user:9999:key") }, // missing
+    }, &out_slices);
+    try std.testing.expectEqual(@as(usize, 2), got_vk);
+    try std.testing.expectEqualStrings("user:0005:key", out_slices[0][0].text);
+    try std.testing.expectEqual(@as(i64, 50), out_slices[0][1].integer);
+    try std.testing.expectEqualStrings("user:0090:key", out_slices[1][0].text);
+    try std.testing.expectEqual(@as(i64, 900), out_slices[1][1].integer);
+
+    // 3. Live parallel writes (MemTable updates/deletes/inserts) + concurrent readers on varvals & varkeys!
+    const upd_vv = try s.prepare("UPDATE varvals SET body = ? WHERE id = ?");
+    defer upd_vv.close();
+    {
+        var r_u = try upd_vv.exec(&.{ .{ .text = @constCast("live-memtable-override") }, .{ .integer = 42 } });
+        r_u.deinit();
+        var r_d = try s.exec("DELETE FROM varvals WHERE id = 43", &.{});
+        r_d.deinit();
+        var r_i = try ins_vv.exec(&.{ .{ .integer = 500 }, .{ .text = @constCast("brand-new-in-memtable") } });
+        r_i.deinit();
+    }
+
+    // MemTable is now non-empty; IN (...) must see live MemTable override, deletion, insert, AND flushed ZFB2 rows!
+    const q_vv_in = try s.prepare("SELECT id, body FROM varvals WHERE id IN (?, ?, ?, ?)");
+    defer q_vv_in.close();
+    var res_vv = try q_vv_in.exec(&.{
+        .{ .integer = 10 }, // flushed SSTable (ZFB2)
+        .{ .integer = 42 }, // updated in live MemTable
+        .{ .integer = 43 }, // deleted in live MemTable
+        .{ .integer = 500 }, // inserted in live MemTable
+    });
+    defer res_vv.deinit();
+    try std.testing.expectEqual(@as(usize, 3), res_vv.rows.items.len);
+    var saw10 = false;
+    var saw42 = false;
+    var saw500 = false;
+    for (res_vv.rows.items) |row| {
+        if (row[0].integer == 10) {
+            try std.testing.expectEqual(@as(usize, 18), row[1].text.len);
+            saw10 = true;
+        } else if (row[0].integer == 42) {
+            try std.testing.expectEqualStrings("live-memtable-override", row[1].text);
+            saw42 = true;
+        } else if (row[0].integer == 500) {
+            try std.testing.expectEqualStrings("brand-new-in-memtable", row[1].text);
+            saw500 = true;
+        } else {
+            return error.UnexpectedRow;
+        }
+    }
+    try std.testing.expect(saw10 and saw42 and saw500);
+
+    // Parallel reader + writer threads stress test (verifying zero races / leaks under concurrent MemTable + cache hits)
+    var stop = std.atomic.Value(bool).init(false);
+    const RWWorker = struct {
+        db: *Database,
+        stop: *std.atomic.Value(bool),
+        is_writer: bool,
+        err: ?anyerror = null,
+
+        fn run(c: *@This()) void {
+            const ws = c.db.newSession(.native) catch |e| {
+                c.err = e;
+                return;
+            };
+            defer ws.close();
+            if (c.is_writer) {
+                const up = ws.prepare("UPDATE varvals SET body = ? WHERE id = ?") catch |e| {
+                    c.err = e;
+                    return;
+                };
+                defer up.close();
+                var k: usize = 0;
+                while (k < 200) : (k += 1) {
+                    const id: i64 = @intCast((k % 20) + 1);
+                    var r = up.exec(&.{ .{ .text = @constCast("concurrent-update") }, .{ .integer = id } }) catch |e| {
+                        c.err = e;
+                        return;
+                    };
+                    r.deinit();
+                }
+                c.stop.store(true, .release);
+            } else {
+                const q = ws.prepare("SELECT id, body FROM varvals WHERE id IN (?, ?, ?, ?)") catch |e| {
+                    c.err = e;
+                    return;
+                };
+                defer q.close();
+                while (!c.stop.load(.acquire)) {
+                    var r = q.exec(&.{ .{ .integer = 5 }, .{ .integer = 15 }, .{ .integer = 55 }, .{ .integer = 95 } }) catch |e| {
+                        c.err = e;
+                        return;
+                    };
+                    if (r.rows.items.len != 4) {
+                        r.deinit();
+                        c.err = error.DataMismatch;
+                        return;
+                    }
+                    r.deinit();
+                }
+            }
+        }
+    };
+    var wctx = RWWorker{ .db = db, .stop = &stop, .is_writer = true };
+    var r1 = RWWorker{ .db = db, .stop = &stop, .is_writer = false };
+    var r2 = RWWorker{ .db = db, .stop = &stop, .is_writer = false };
+    const th_w = try std.Thread.spawn(.{}, RWWorker.run, .{&wctx});
+    const th_r1 = try std.Thread.spawn(.{}, RWWorker.run, .{&r1});
+    const th_r2 = try std.Thread.spawn(.{}, RWWorker.run, .{&r2});
+    th_w.join();
+    th_r1.join();
+    th_r2.join();
+    if (wctx.err) |e| return e;
+    if (r1.err) |e| return e;
+    if (r2.err) |e| return e;
+}

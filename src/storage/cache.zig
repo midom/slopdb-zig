@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const options_mod = @import("options.zig");
+const block_mod = @import("block.zig");
 
 const CacheKey = struct {
     file_num: u64,
@@ -307,20 +308,58 @@ pub const BlockCache = struct {
         }
     }
 
-    /// Packs a cached block slice into a single 64-bit word `(len_u16 << 48) | ptr_u48`
-    /// for 0-miss direct-indexed lookup inside `PointIndexEntry`. Returns 0 if un-packable.
+    pub const DirectSlot = union(enum) {
+        empty,
+        raw: []const u8,
+        zfb: struct {
+            entries_ptr: [*]const u8,
+            count: usize,
+            vlen: usize,
+        },
+    };
+
+    /// Packs a cached block into a single 64-bit word for 0-miss direct-indexed lookup:
+    /// - Bit 63 == 1: compact fixed-stride `ZFB1` block (`vlen_u7 << 56 | count_u8 << 48 | entries_ptr_u48`)
+    /// - Bit 63 == 0: raw LevelDB block (`len_u15 << 48 | ptr_u48`)
     pub inline fn packDirectSlice(data: []const u8) u64 {
+        if (block_mod.isZfbBlock(data)) {
+            const count: u64 = std.mem.readInt(u16, data[4..6], .little);
+            const vlen: u64 = std.mem.readInt(u16, data[6..8], .little);
+            const entries_addr: usize = @intFromPtr(data.ptr + block_mod.zfb_header_size);
+            if (count == 0 or count > 255 or vlen == 0 or vlen > 127 or (entries_addr >> 48) != 0) return 0;
+            return (@as(u64, 1) << 63) | (vlen << 56) | (count << 48) | @as(u64, @intCast(entries_addr));
+        }
         const addr: usize = @intFromPtr(data.ptr);
-        if (data.len == 0 or data.len > 0xFFFF or (addr >> 48) != 0) return 0;
+        if (data.len == 0 or data.len > 0x7FFF or (addr >> 48) != 0) return 0;
         return (@as(u64, @intCast(data.len)) << 48) | @as(u64, @intCast(addr));
     }
 
-    pub inline fn unpackDirectSlice(packed_val: u64) ?[]const u8 {
-        if (packed_val == 0) return null;
-        const len: usize = @intCast(packed_val >> 48);
+    pub inline fn unpackDirectSlot(packed_val: u64) DirectSlot {
+        if (packed_val == 0) return .empty;
         const addr: usize = @intCast(packed_val & 0x0000_FFFF_FFFF_FFFF);
         const ptr: [*]const u8 = @ptrFromInt(addr);
-        return ptr[0..len];
+        if ((packed_val >> 63) != 0) {
+            return .{ .zfb = .{
+                .entries_ptr = ptr,
+                .count = @intCast((packed_val >> 48) & 0xFF),
+                .vlen = @intCast((packed_val >> 56) & 0x7F),
+            } };
+        }
+        const len: usize = @intCast((packed_val >> 48) & 0x7FFF);
+        return .{ .raw = ptr[0..len] };
+    }
+
+    pub inline fn unpackDirectSlice(packed_val: u64) ?[]const u8 {
+        return switch (unpackDirectSlot(packed_val)) {
+            .raw => |d| d,
+            .zfb => |z| blk: {
+                const hdr = z.entries_ptr - block_mod.zfb_header_size;
+                const flags = std.mem.readInt(u32, hdr[28..32], .little);
+                const seqs_bytes: usize = if ((flags & block_mod.zfb_flag_mixed_seq) != 0) z.count * 8 else 0;
+                break :blk hdr[0 .. block_mod.zfb_header_size + z.count * (8 + z.vlen) + seqs_bytes];
+            },
+            .empty => null,
+        };
     }
 
     pub inline fn recordDirectHits(self: *BlockCache, reader_slot: ?usize, count: u64) void {
