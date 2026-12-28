@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+zlopdb.data/
+*.o
+*.a
+*.dylib
+.DS_Store

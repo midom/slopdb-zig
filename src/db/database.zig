@@ -1,0 +1,1477 @@
+const std = @import("std");
+const Io = std.Io;
+const lsm_mod = @import("../storage/lsm.zig");
+const ast = @import("../sql/ast.zig");
+const parser = @import("../sql/parser.zig");
+const value_mod = @import("../sql/value.zig");
+const catalog_mod = @import("../sql/catalog.zig");
+const result_mod = @import("../sql/result.zig");
+const prepared_plan = @import("../sql/prepared_plan.zig");
+const executor_mod = @import("../sql/executor.zig");
+const expr_mod = @import("../sql/expr.zig");
+const functions = @import("../sql/functions.zig");
+const collation_mod = @import("../sql/collation.zig");
+const locking = @import("locking.zig");
+const activity_mod = @import("activity.zig");
+
+const Value = value_mod.Value;
+const Dialect = value_mod.Dialect;
+const Catalog = catalog_mod.Catalog;
+const ExecResult = result_mod.ExecResult;
+const TxOverlay = result_mod.TxOverlay;
+
+pub const IntegrityReport = struct {
+    tables_checked: usize = 0,
+    rows_checked: u64 = 0,
+    index_entries_checked: u64 = 0,
+    sstables_checked: usize = 0,
+    physical_entries_checked: u64 = 0,
+};
+
+/// Optional replication callback installed by Raft Node so writes replicate through consensus.
+pub const ReplicationHook = struct {
+    ctx: *anyopaque,
+    propose_wal: *const fn (ctx: *anyopaque, mutations: []const lsm_mod.Mutation, durable: bool) anyerror![]u8,
+    check_read: *const fn (ctx: *anyopaque, barrier: ast.ReadBarrierMode) anyerror!void,
+    wait_position: *const fn (ctx: *anyopaque, pos: []const u8, timeout_ms: i64) anyerror!void,
+    current_position: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8,
+};
+
+pub const Savepoint = struct {
+    name: []u8,
+    overlay_mark: usize,
+    lock_mark: usize,
+    catalog_dirty_before: bool = false,
+};
+
+pub const Database = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    lsm: *lsm_mod.LSMTree,
+    opts: lsm_mod.Options,
+    catalog_mu: Io.RwLock,
+    catalog: Catalog,
+    lock_mgr: locking.LockManager,
+    activity: activity_mod.ActivityRegistry,
+    replication: ?ReplicationHook = null,
+    closed: std.atomic.Value(bool),
+
+    pub fn open(allocator: std.mem.Allocator, io: Io, dir_path: []const u8, opts: lsm_mod.Options) !*Database {
+        const lsm = try lsm_mod.LSMTree.open(allocator, io, dir_path, opts);
+        errdefer lsm.close() catch {};
+
+        // Purge any leftover temporary table keys [0x03, 0x04) on open
+        _ = try lsm.deleteRange(&[_]u8{0x03}, &[_]u8{0x04}, true);
+
+        var cat = try Catalog.init(allocator);
+        errdefer cat.deinit();
+        try cat.loadFromLSM(lsm, lsm.currentSequence());
+
+        const db = try allocator.create(Database);
+        db.* = .{
+            .allocator = allocator,
+            .io = io,
+            .lsm = lsm,
+            .opts = opts,
+            .catalog_mu = Io.RwLock.init,
+            .catalog = cat,
+            .lock_mgr = locking.LockManager.init(allocator, io, opts.deadlock_detection, opts.lock_timeout_ns),
+            .activity = activity_mod.ActivityRegistry.init(allocator, io),
+            .closed = std.atomic.Value(bool).init(false),
+        };
+        // Collation key version guard: if DB uses non-binary collation without v1 marker, rebuild keys once
+        if (!db.catalog.collation_keys_v1 and db.catalog.collation != .binary and db.catalog.tables.count() > 0) {
+            db.setCollation(db.catalog.collation.name()) catch {};
+        }
+        return db;
+    }
+
+    pub fn close(self: *Database) !void {
+        if (self.closed.swap(true, .acq_rel)) return;
+        const alloc = self.allocator;
+        self.catalog.deinit();
+        self.lock_mgr.deinit();
+        self.activity.deinit();
+        try self.lsm.close();
+        alloc.destroy(self);
+    }
+
+    pub fn setReplicationHook(self: *Database, hook: ?ReplicationHook) void {
+        self.replication = hook;
+    }
+
+    pub fn reloadCatalogFromLSM(self: *Database) !void {
+        self.catalog_mu.lockUncancelable(self.io);
+        defer self.catalog_mu.unlock(self.io);
+        self.catalog.deinit();
+        self.catalog = try Catalog.init(self.allocator);
+        try self.catalog.loadFromLSM(self.lsm, self.lsm.currentSequence());
+    }
+
+    pub fn newSession(self: *Database, dialect: Dialect) !*Session {
+        const sid = self.activity.reserveBackendId();
+        const act_rec = try self.activity.register(sid, "slopdb", "main");
+        const sess = try self.allocator.create(Session);
+        sess.* = .{
+            .allocator = self.allocator,
+            .db = self,
+            .session_id = sid,
+            .activity_rec = act_rec,
+            .dialect = dialect,
+            .mysql_quoting = self.opts.mysql_quoting or dialect == .mysql,
+            .current_schema = try self.allocator.dupe(u8, "main"),
+            .database_name = try self.allocator.dupe(u8, "main"),
+            .user_name = try self.allocator.dupe(u8, "slopdb"),
+            .isolation = if (dialect == .mysql) .repeatable_read else .read_committed,
+            .autocommit = true,
+            .in_tx = false,
+            .tx_aborted = false,
+            .consistent_snapshot = null,
+            .read_barrier = .default,
+            .overlay = TxOverlay.init(self.allocator),
+            .locks = locking.OwnerLocks.init(self.allocator, sid),
+            .savepoints = .empty,
+            .user_vars = std.StringHashMap(Value).init(self.allocator),
+            .last_insert_rowid = 0,
+            .changes = 0,
+            .found_rows = 0,
+            .last_commit_position = null,
+            .tx_catalog_dirty = false,
+            .canceled = std.atomic.Value(bool).init(false),
+            .plan_cache = prepared_plan.PlanCache.init(self.allocator),
+        };
+        return sess;
+    }
+
+    /// Convenience one-shot execution using a fresh session.
+    pub fn exec(self: *Database, sql_text: []const u8, params: []const Value) !ExecResult {
+        const sess = try self.newSession(.native);
+        defer sess.close();
+        return sess.exec(sql_text, params);
+    }
+
+    pub fn setCollation(self: *Database, mode_str: []const u8) !void {
+        const sql_cmd = try std.fmt.allocPrint(self.allocator, "PRAGMA collation='{s}'", .{mode_str});
+        defer self.allocator.free(sql_cmd);
+        var r = try self.exec(sql_cmd, &.{});
+        r.deinit();
+    }
+
+    pub fn backup(self: *Database, dest_path: []const u8) !void {
+        try self.lsm.backup(dest_path);
+    }
+
+    /// Multi-phase online non-blocking CREATE INDEX:
+    /// Phase 1 (brief exclusive catalog lock): register `.write_only` index + pin snapshot S1.
+    /// Phase 2 (unlocked — concurrent readers/writers run freely!): backfill index entries from S1.
+    /// Phase 3 (brief exclusive catalog lock): catch up rows modified since S1, flip `.ready`, persist catalog.
+    pub fn createIndexOnline(self: *Database, stmt: ast.CreateIndexStmt) !void {
+        const alloc = self.allocator;
+        const idx_canon = try Catalog.canonicalName(alloc, stmt.schema, stmt.name, "main");
+        defer alloc.free(idx_canon);
+        const tbl_canon = try Catalog.canonicalName(alloc, stmt.table_schema, stmt.table_name, "main");
+        defer alloc.free(tbl_canon);
+
+        // Phase 1: Register `.write_only` index under brief exclusive lock and take snapshot S1
+        var tbl_copy: catalog_mod.TableInfo = undefined;
+        var idx_copy: catalog_mod.IndexInfo = undefined;
+        var coll: collation_mod.Collation = .binary;
+        var s1: u64 = 0;
+
+        {
+            self.catalog_mu.lockUncancelable(self.io);
+            defer self.catalog_mu.unlock(self.io);
+
+            if (self.catalog.indexes.contains(idx_canon)) {
+                if (stmt.if_not_exists) return;
+                return error.IndexAlreadyExists;
+            }
+            const tbl = self.catalog.getTable(tbl_canon) orelse return error.TableNotFound;
+            for (stmt.columns) |col| {
+                if (tbl.findColumnIndex(col.name) == null) return error.ColumnNotFound;
+            }
+
+            var cols: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (cols.items) |c| alloc.free(c);
+                cols.deinit(alloc);
+            }
+            var pfxs: std.ArrayList(usize) = .empty;
+            errdefer pfxs.deinit(alloc);
+            for (stmt.columns) |col| {
+                try cols.append(alloc, try alloc.dupe(u8, col.name));
+                try pfxs.append(alloc, col.prefix_len orelse 0);
+            }
+            var ft_cfg = if (stmt.fulltext and stmt.with_options.len > 0)
+                try @import("../sql/fulltext.zig").Config.fromOptions(alloc, stmt.with_options)
+            else
+                @import("../sql/fulltext.zig").Config{};
+            errdefer ft_cfg.deinit(alloc);
+
+            const info = catalog_mod.IndexInfo{
+                .id = if (tbl.temporary) self.catalog.allocTempId() else self.catalog.allocObjectId(),
+                .name = try alloc.dupe(u8, idx_canon),
+                .table_name = try alloc.dupe(u8, tbl_canon),
+                .columns = cols,
+                .prefix_lens = pfxs,
+                .unique = stmt.unique,
+                .fulltext = stmt.fulltext,
+                .fulltext_cfg = ft_cfg,
+                .temporary = tbl.temporary,
+                .state = .write_only,
+            };
+            try self.catalog.indexes.put(try alloc.dupe(u8, idx_canon), info);
+            self.catalog.version +%= 1;
+
+            tbl_copy = try tbl.clone(alloc);
+            idx_copy = try self.catalog.indexes.get(idx_canon).?.clone(alloc);
+            coll = self.catalog.collation;
+            s1 = try self.lsm.snapshot();
+        }
+        defer tbl_copy.deinit(alloc);
+        defer idx_copy.deinit(alloc);
+        defer self.lsm.releaseSnapshot(s1);
+
+        // Cleanup helper on error (removes partial index keys and unregisters pending index)
+        errdefer {
+            const pfx = idx_copy.indexPrefix();
+            const end_pfx = idx_copy.indexRangeEnd();
+            _ = self.lsm.deleteRange(&pfx, &end_pfx, idx_copy.temporary) catch {};
+            self.catalog_mu.lockUncancelable(self.io);
+            if (self.catalog.indexes.fetchRemove(idx_canon)) |rem| {
+                alloc.free(rem.key);
+                var iv = rem.value;
+                iv.deinit(alloc);
+                self.catalog.version +%= 1;
+            }
+            self.catalog_mu.unlock(self.io);
+        }
+
+        // Phase 2 (UNLOCKED): Snapshot backfill from S1
+        var muts: std.ArrayList(lsm_mod.Mutation) = .empty;
+        defer muts.deinit(alloc);
+        var bufs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (bufs.items) |b| alloc.free(b);
+            bufs.deinit(alloc);
+        }
+        var seen_unique = std.StringHashMap(void).init(alloc);
+        defer {
+            var kit = seen_unique.keyIterator();
+            while (kit.next()) |k| alloc.free(k.*);
+            seen_unique.deinit();
+        }
+
+        {
+            var it = try self.lsm.newStreamingIterator(alloc, s1, &tbl_copy.rowPrefix(), &tbl_copy.rowRangeEnd());
+            defer it.deinit();
+            while (it.isValid()) : (try it.advance()) {
+                const row = try value_mod.decodeRow(alloc, it.value(), tbl_copy.columns.items.len);
+                defer value_mod.freeRow(alloc, row);
+                try encodeOnlineIndexEntry(alloc, &tbl_copy, &idx_copy, row, it.key(), coll, &muts, &bufs, &seen_unique);
+            }
+        }
+        if (muts.items.len > 0) {
+            _ = try self.lsm.writeBatch(muts.items);
+        }
+
+        // Phase 3 (brief exclusive catalog lock): Catch up rows modified since S1 & publish `.ready`!
+        self.catalog_mu.lockUncancelable(self.io);
+        defer self.catalog_mu.unlock(self.io);
+
+        const cur_seq = self.lsm.currentSequence();
+        if (cur_seq > s1) {
+            var catch_muts: std.ArrayList(lsm_mod.Mutation) = .empty;
+            defer catch_muts.deinit(alloc);
+            var catch_bufs: std.ArrayList([]u8) = .empty;
+            defer {
+                for (catch_bufs.items) |b| alloc.free(b);
+                catch_bufs.deinit(alloc);
+            }
+            var it2 = try self.lsm.newStreamingIterator(alloc, cur_seq, &tbl_copy.rowPrefix(), &tbl_copy.rowRangeEnd());
+            defer it2.deinit();
+            while (it2.isValid()) : (try it2.advance()) {
+                if (!try self.lsm.changedSince(it2.key(), s1)) continue;
+                const row = try value_mod.decodeRow(alloc, it2.value(), tbl_copy.columns.items.len);
+                defer value_mod.freeRow(alloc, row);
+                try encodeOnlineIndexEntry(alloc, &tbl_copy, &idx_copy, row, it2.key(), coll, &catch_muts, &catch_bufs, &seen_unique);
+            }
+            if (catch_muts.items.len > 0) {
+                _ = try self.lsm.writeBatch(catch_muts.items);
+            }
+        }
+
+        if (self.catalog.indexes.getPtr(idx_canon)) |idx_ptr| {
+            idx_ptr.state = .ready;
+        }
+        self.catalog.version +%= 1;
+
+        var cat_muts: std.ArrayList(lsm_mod.Mutation) = .empty;
+        defer cat_muts.deinit(alloc);
+        var cat_bufs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (cat_bufs.items) |b| alloc.free(b);
+            cat_bufs.deinit(alloc);
+        }
+        try self.catalog.encodeCatalogMutations(alloc, &cat_muts, &cat_bufs, !self.opts.disable_autoincrement_persistence);
+        if (cat_muts.items.len > 0) {
+            _ = try self.lsm.writeBatch(cat_muts.items);
+        }
+    }
+
+    fn encodeOnlineIndexEntry(
+        alloc: std.mem.Allocator,
+        tbl: *const catalog_mod.TableInfo,
+        idx: *const catalog_mod.IndexInfo,
+        row: []const Value,
+        rk: []const u8,
+        coll: collation_mod.Collation,
+        muts: *std.ArrayList(lsm_mod.Mutation),
+        bufs: *std.ArrayList([]u8),
+        seen_unique: *std.StringHashMap(void),
+    ) !void {
+        if (idx.fulltext) {
+            var field_strs: std.ArrayList([]u8) = .empty;
+            defer {
+                for (field_strs.items) |fs| alloc.free(fs);
+                field_strs.deinit(alloc);
+            }
+            for (idx.columns.items) |cn| {
+                const cidx = tbl.findColumnIndex(cn) orelse continue;
+                if (row[cidx].isNull()) {
+                    try field_strs.append(alloc, try alloc.dupe(u8, ""));
+                } else {
+                    try field_strs.append(alloc, try row[cidx].toStringAlloc(alloc));
+                }
+            }
+            const slices = try alloc.alloc([]const u8, field_strs.items.len);
+            defer alloc.free(slices);
+            for (field_strs.items, 0..) |fs, i| slices[i] = fs;
+            var toks = try @import("../sql/fulltext.zig").tokenizeFields(alloc, slices, &idx.fulltext_cfg);
+            defer {
+                for (toks.items) |t| alloc.free(t.term);
+                toks.deinit(alloc);
+            }
+            const pfx = idx.indexPrefix();
+            const dkey = try std.fmt.allocPrint(alloc, "{s}d:{s}", .{ pfx, rk });
+            try bufs.append(alloc, dkey);
+            const cnt_buf = try alloc.alloc(u8, 8);
+            std.mem.writeInt(u64, cnt_buf[0..8], toks.items.len, .little);
+            try bufs.append(alloc, cnt_buf);
+            try muts.append(alloc, .{ .op_type = .value, .key = dkey, .value = cnt_buf, .no_wal = idx.temporary });
+            for (toks.items) |t| {
+                const pkey = try std.fmt.allocPrint(alloc, "{s}p:{s}:{s}", .{ pfx, t.term, rk });
+                try bufs.append(alloc, pkey);
+                try muts.append(alloc, .{ .op_type = .value, .key = pkey, .value = "\x01", .no_wal = idx.temporary });
+            }
+            return;
+        }
+
+        if (idx.unique) {
+            var any_null = false;
+            for (idx.columns.items) |cn| {
+                const cidx = tbl.findColumnIndex(cn) orelse {
+                    any_null = true;
+                    break;
+                };
+                if (row[cidx].isNull()) {
+                    any_null = true;
+                    break;
+                }
+            }
+            if (!any_null) {
+                const upfx = try idx.encodeIndexKey(alloc, tbl, row, "", coll);
+                if (seen_unique.contains(upfx)) {
+                    alloc.free(upfx);
+                    return error.UniqueConstraintViolation;
+                }
+                try seen_unique.put(upfx, {});
+            }
+        }
+
+        const ikey = try idx.encodeIndexKey(alloc, tbl, row, rk, coll);
+        try bufs.append(alloc, ikey);
+        try muts.append(alloc, .{ .op_type = .value, .key = ikey, .value = "", .no_wal = idx.temporary });
+    }
+
+    pub fn checkIntegrity(self: *Database) !IntegrityReport {
+        const phys = try self.lsm.checkIntegrity(self.allocator);
+        const snap = try self.lsm.snapshot();
+        defer self.lsm.releaseSnapshot(snap);
+
+        self.catalog_mu.lockSharedUncancelable(self.io);
+        defer self.catalog_mu.unlockShared(self.io);
+
+        var overlay = TxOverlay.init(self.allocator);
+        defer overlay.deinit();
+        var sinfo = functions.SessionInfo{ .dialect = .native, .io = self.io, .collation = self.catalog.collation };
+        var uvars = std.StringHashMap(Value).init(self.allocator);
+        defer uvars.deinit();
+        var ex = executor_mod.Executor.init(self.allocator, self.lsm, &self.catalog, &overlay, snap, &sinfo, &uvars);
+        defer ex.deinit();
+        const sql_rep = try ex.checkSqlIntegrity();
+
+        return .{
+            .tables_checked = sql_rep.tables_checked,
+            .rows_checked = sql_rep.rows_checked,
+            .index_entries_checked = sql_rep.index_entries_checked,
+            .sstables_checked = phys.tables,
+            .physical_entries_checked = phys.entries,
+        };
+    }
+
+    pub fn stats(self: *Database) lsm_mod.LSMStats {
+        return self.lsm.stats();
+    }
+
+    pub fn lockWaits(self: *Database, allocator: std.mem.Allocator) ![]locking.LockWaitInfo {
+        return self.lock_mgr.lockWaits(allocator);
+    }
+};
+
+pub const Session = struct {
+    allocator: std.mem.Allocator,
+    db: *Database,
+    session_id: u64,
+    activity_rec: *activity_mod.ActivityRecord,
+    dialect: Dialect,
+    mysql_quoting: bool,
+    current_schema: []u8,
+    database_name: []u8,
+    user_name: []u8,
+    isolation: ast.IsolationLevel,
+    autocommit: bool,
+    in_tx: bool,
+    tx_aborted: bool,
+    consistent_snapshot: ?u64,
+    read_barrier: ast.ReadBarrierMode,
+    overlay: TxOverlay,
+    locks: locking.OwnerLocks,
+    savepoints: std.ArrayList(Savepoint),
+    user_vars: std.StringHashMap(Value),
+    last_insert_rowid: i64,
+    changes: i64,
+    found_rows: i64,
+    last_commit_position: ?[]u8,
+    tx_catalog_dirty: bool,
+    canceled: std.atomic.Value(bool),
+    plan_cache: prepared_plan.PlanCache,
+
+    pub fn cancel(self: *Session) void {
+        self.canceled.store(true, .release);
+    }
+
+    pub fn setDatabase(self: *Session, database: []const u8) !void {
+        const d = try self.allocator.dupe(u8, database);
+        self.allocator.free(self.database_name);
+        self.database_name = d;
+    }
+
+    pub fn close(self: *Session) void {
+        if (self.in_tx) self.rollback();
+        self.db.activity.unregister(self.session_id);
+        self.overlay.deinit();
+        self.locks.deinit();
+        for (self.savepoints.items) |sp| self.allocator.free(sp.name);
+        self.savepoints.deinit(self.allocator);
+        var uvit = self.user_vars.iterator();
+        while (uvit.next()) |kv| {
+            self.allocator.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(self.allocator);
+        }
+        self.user_vars.deinit();
+        self.allocator.free(self.current_schema);
+        self.allocator.free(self.database_name);
+        self.allocator.free(self.user_name);
+        if (self.last_commit_position) |cp| self.allocator.free(cp);
+        self.plan_cache.deinit();
+        self.allocator.destroy(self);
+    }
+
+    pub fn setIdentity(self: *Session, user: []const u8, database: []const u8) !void {
+        const u = try self.allocator.dupe(u8, user);
+        const d = try self.allocator.dupe(u8, database);
+        self.allocator.free(self.user_name);
+        self.allocator.free(self.database_name);
+        self.user_name = u;
+        self.database_name = d;
+    }
+
+    pub fn setCurrentSchema(self: *Session, schema: []const u8) !void {
+        const lower = try Catalog.lowerDup(self.allocator, schema);
+        const target = if (std.mem.eql(u8, lower, "public")) blk: {
+            self.allocator.free(lower);
+            break :blk try self.allocator.dupe(u8, "main");
+        } else lower;
+        self.allocator.free(self.current_schema);
+        self.current_schema = target;
+    }
+
+    pub fn begin(self: *Session, opts: ast.BeginStmt) !void {
+        if (self.in_tx) return error.TransactionAlreadyActive;
+        if (opts.isolation) |iso| self.isolation = iso;
+        self.in_tx = true;
+        self.tx_aborted = false;
+        self.tx_catalog_dirty = false;
+        if (opts.consistent_snapshot or (self.dialect == .postgres and self.isolation == .repeatable_read)) {
+            self.consistent_snapshot = try self.db.lsm.snapshot();
+        }
+        self.activity_rec.setStateFast(.idle_in_transaction);
+    }
+
+    pub fn commit(self: *Session, durability: ast.CommitDurability) !void {
+        if (!self.in_tx) return;
+        if (self.tx_aborted) {
+            self.rollback();
+            return;
+        }
+        defer self.cleanupTxState();
+
+        var muts: std.ArrayList(lsm_mod.Mutation) = .empty;
+        defer muts.deinit(self.allocator);
+        var owned_bufs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned_bufs.items) |b| self.allocator.free(b);
+            owned_bufs.deinit(self.allocator);
+        }
+
+        const overlay_muts = try self.overlay.buildMutations(self.allocator);
+        defer self.allocator.free(overlay_muts);
+        try muts.appendSlice(self.allocator, overlay_muts);
+
+        if (self.tx_catalog_dirty) {
+            self.db.catalog_mu.lockSharedUncancelable(self.db.io);
+            defer self.db.catalog_mu.unlockShared(self.db.io);
+            try self.db.catalog.encodeCatalogMutations(
+                self.allocator,
+                &muts,
+                &owned_bufs,
+                !self.db.opts.disable_autoincrement_persistence,
+            );
+        }
+
+        if (muts.items.len > 0) {
+            if (self.db.replication) |rep| {
+                const pos = try rep.propose_wal(rep.ctx, muts.items, durability == .durable);
+                if (self.last_commit_position) |old| self.allocator.free(old);
+                self.last_commit_position = pos;
+            } else {
+                _ = try self.db.lsm.writeBatch(muts.items);
+            }
+        }
+    }
+
+    pub fn rollback(self: *Session) void {
+        if (!self.in_tx) return;
+        if (self.tx_catalog_dirty) {
+            self.db.reloadCatalogFromLSM() catch {};
+        }
+        self.cleanupTxState();
+    }
+
+    fn cleanupTxState(self: *Session) void {
+        self.overlay.clear();
+        self.db.lock_mgr.releaseAll(&self.locks);
+        for (self.savepoints.items) |sp| self.allocator.free(sp.name);
+        self.savepoints.clearRetainingCapacity();
+        if (self.consistent_snapshot) |cs| {
+            self.db.lsm.releaseSnapshot(cs);
+            self.consistent_snapshot = null;
+        }
+        self.in_tx = false;
+        self.tx_aborted = false;
+        self.tx_catalog_dirty = false;
+        self.db.activity.setQuery(self.session_id, .idle, "");
+    }
+
+    pub fn savepoint(self: *Session, name: []const u8) !void {
+        if (!self.in_tx) try self.begin(.{});
+        try self.savepoints.append(self.allocator, .{
+            .name = try self.allocator.dupe(u8, name),
+            .overlay_mark = self.overlay.mark(),
+            .lock_mark = self.locks.mark(),
+            .catalog_dirty_before = self.tx_catalog_dirty,
+        });
+    }
+
+    pub fn rollbackTo(self: *Session, name: []const u8) !void {
+        var idx: ?usize = null;
+        var i = self.savepoints.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.ascii.eqlIgnoreCase(self.savepoints.items[i].name, name)) {
+                idx = i;
+                break;
+            }
+        }
+        const found = idx orelse return error.SavepointNotFound;
+        const sp = self.savepoints.items[found];
+        try self.overlay.rollbackTo(sp.overlay_mark);
+        self.db.lock_mgr.restore(&self.locks, sp.lock_mark);
+        if (self.tx_catalog_dirty and !sp.catalog_dirty_before) {
+            try self.db.reloadCatalogFromLSM();
+            self.tx_catalog_dirty = false;
+        }
+        // Remove nested savepoints after `found`
+        for (self.savepoints.items[found + 1 ..]) |nested| self.allocator.free(nested.name);
+        self.savepoints.items.len = found + 1;
+        self.tx_aborted = false;
+    }
+
+    pub fn releaseSavepoint(self: *Session, name: []const u8) !void {
+        var idx: ?usize = null;
+        var i = self.savepoints.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.ascii.eqlIgnoreCase(self.savepoints.items[i].name, name)) {
+                idx = i;
+                break;
+            }
+        }
+        const found = idx orelse return error.SavepointNotFound;
+        for (self.savepoints.items[found..]) |sp| self.allocator.free(sp.name);
+        self.savepoints.items.len = found;
+    }
+
+    pub fn exec(self: *Session, sql_text: []const u8, params: []const Value) !ExecResult {
+        var parsed = try parser.parse(self.allocator, sql_text, .{
+            .dialect = self.dialect,
+            .mysql_quoting = self.mysql_quoting,
+        });
+        defer parsed.deinit();
+        return self.execParsed(&parsed, params);
+    }
+
+    pub fn execParsed(self: *Session, parsed: *const ast.ParsedStatement, params: []const Value) !ExecResult {
+        self.activity_rec.setQueryFast(self.db.io, .active, parsed.raw_sql);
+        defer self.activity_rec.setStateFast(
+            if (self.in_tx) (if (self.tx_aborted) .idle_in_transaction_aborted else .idle_in_transaction) else .idle,
+        );
+
+        // Online non-blocking multi-phase CREATE INDEX when outside an explicit transaction!
+        if (!self.in_tx and parsed.stmt == .create_index and self.db.replication == null) {
+            try self.db.createIndexOnline(parsed.stmt.create_index);
+            return ExecResult.init(self.allocator);
+        }
+
+        // Handle transaction control statements directly
+        switch (parsed.stmt) {
+            .begin => |b| {
+                try self.begin(b);
+                return ExecResult.init(self.allocator);
+            },
+            .commit => |dur| {
+                try self.commit(dur);
+                var r = ExecResult.init(self.allocator);
+                if (self.last_commit_position) |cp| r.commit_position = try self.allocator.dupe(u8, cp);
+                return r;
+            },
+            .rollback => {
+                self.rollback();
+                return ExecResult.init(self.allocator);
+            },
+            .savepoint => |name| {
+                try self.savepoint(name);
+                return ExecResult.init(self.allocator);
+            },
+            .rollback_to => |name| {
+                try self.rollbackTo(name);
+                return ExecResult.init(self.allocator);
+            },
+            .release_savepoint => |name| {
+                try self.releaseSavepoint(name);
+                return ExecResult.init(self.allocator);
+            },
+            .set_isolation => |si| {
+                self.isolation = si.level;
+                return ExecResult.init(self.allocator);
+            },
+            .set_read_barrier => |rb| {
+                self.read_barrier = rb;
+                return ExecResult.init(self.allocator);
+            },
+            .wait_for_position => |wfp| {
+                if (self.db.replication) |rep| {
+                    var sinfo = self.makeSessionInfo();
+                    const ectx = @import("../sql/expr.zig").EvalContext{
+                        .allocator = self.allocator,
+                        .params = params,
+                        .session = &sinfo,
+                    };
+                    var pv = try @import("../sql/expr.zig").evalExpr(&ectx, wfp.position);
+                    defer pv.deinit(self.allocator);
+                    var tv = try @import("../sql/expr.zig").evalExpr(&ectx, wfp.timeout);
+                    defer tv.deinit(self.allocator);
+                    const pstr = try pv.toStringAlloc(self.allocator);
+                    defer self.allocator.free(pstr);
+                    try rep.wait_position(rep.ctx, pstr, try tv.toInt64());
+                }
+                return ExecResult.init(self.allocator);
+            },
+            .use_schema => |sc| {
+                try self.setCurrentSchema(sc);
+                return ExecResult.init(self.allocator);
+            },
+            .discard_all => {
+                if (self.in_tx) return error.CannotDiscardInTransaction;
+                return ExecResult.init(self.allocator);
+            },
+            else => {},
+        }
+
+        // PostgreSQL aborted transaction guard (25P02)
+        if (self.in_tx and self.tx_aborted and self.dialect == .postgres) {
+            return error.TransactionAborted;
+        }
+
+        // Replication read admission check
+        if (self.db.replication) |rep| {
+            try rep.check_read(rep.ctx, self.read_barrier);
+        }
+
+        const implicit_tx = !self.in_tx and self.autocommit;
+        if (!self.in_tx and !self.autocommit) {
+            try self.begin(.{});
+        }
+
+        const overlay_mark = self.overlay.mark();
+        const lock_mark = self.locks.mark();
+
+        // Lock-free fast snapshot selection based on isolation level (zero LSMTree.mu locks!)
+        const is_plain_read = (parsed.stmt == .query and parsed.stmt.query.locking.mode == .none);
+        var fast_snap_handle: ?lsm_mod.SnapshotHandle = null;
+        const snap = if (self.in_tx and self.isolation == .repeatable_read and (is_plain_read or self.dialect == .postgres)) blk: {
+            if (self.consistent_snapshot == null) {
+                self.consistent_snapshot = try self.db.lsm.snapshot();
+            }
+            break :blk self.consistent_snapshot.?;
+        } else blk: {
+            const fh = try self.db.lsm.acquireFastSnapshot();
+            fast_snap_handle = fh;
+            break :blk fh.seq;
+        };
+        defer if (fast_snap_handle) |fh| self.db.lsm.releaseFastSnapshot(fh);
+
+        var sinfo = self.makeSessionInfo();
+        const need_activity = referencesActivityView(parsed.raw_sql);
+        const act_rows: []@import("../sql/virtual_catalogs.zig").ActivityRow = if (need_activity) try self.db.activity.snapshot(self.allocator) else &.{};
+        defer if (need_activity) activity_mod.ActivityRegistry.freeSnapshot(self.allocator, act_rows);
+
+        var rep_pos: ?[]u8 = null;
+        defer if (rep_pos) |rp| self.allocator.free(rp);
+        if (self.db.replication) |rep| {
+            rep_pos = rep.current_position(rep.ctx, self.allocator) catch null;
+        }
+
+        const is_ddl = isDdlStmt(parsed.stmt);
+        var catalog_locked = true;
+        if (is_ddl) {
+            self.db.catalog_mu.lockUncancelable(self.db.io);
+        } else {
+            self.db.catalog_mu.lockSharedUncancelable(self.db.io);
+        }
+        defer if (catalog_locked) {
+            if (is_ddl) self.db.catalog_mu.unlock(self.db.io) else self.db.catalog_mu.unlockShared(self.db.io);
+        };
+
+        // Fast compiled prepared plan path (for repeated parameterized PK SELECT / INSERT / DELETE!)
+        var fast_dml_res: ?ExecResult = null;
+        if (!is_ddl and params.len > 0) {
+            const cplan = self.plan_cache.getOrCompile(parsed, &self.db.catalog, self.current_schema) catch null;
+            if (cplan) |cp| {
+                switch (cp.*) {
+                    .point_select => |*ps| {
+                        return prepared_plan.execPointSelectPlan(
+                            self.allocator,
+                            ps,
+                            &self.overlay,
+                            self.db.lsm,
+                            snap,
+                            params,
+                            self.dialect,
+                        );
+                    },
+                    .insert_plan => |*ip| {
+                        fast_dml_res = prepared_plan.execInsertPlan(
+                            self.allocator,
+                            ip,
+                            &self.overlay,
+                            self.db.lsm,
+                            snap,
+                            params,
+                            self.dialect,
+                        ) catch |err| {
+                            self.overlay.rollbackTo(overlay_mark) catch {};
+                            if (self.in_tx and self.dialect == .postgres) self.tx_aborted = true;
+                            return err;
+                        };
+                    },
+                    .delete_pk => |*dp| {
+                        fast_dml_res = prepared_plan.execDeletePkPlan(
+                            self.allocator,
+                            dp,
+                            &self.overlay,
+                            self.db.lsm,
+                            snap,
+                            params,
+                            self.dialect,
+                        ) catch |err| {
+                            self.overlay.rollbackTo(overlay_mark) catch {};
+                            if (self.in_tx and self.dialect == .postgres) self.tx_aborted = true;
+                            return err;
+                        };
+                    },
+                    .none => {},
+                }
+            }
+        }
+
+        var res = if (fast_dml_res) |fr| blk: {
+            self.changes = fr.affected_rows;
+            break :blk fr;
+        } else blk: {
+            var ex = executor_mod.Executor.init(
+                self.allocator,
+                self.db.lsm,
+                &self.db.catalog,
+                &self.overlay,
+                snap,
+                &sinfo,
+                &self.user_vars,
+            );
+            defer ex.deinit();
+            ex.params = params;
+            ex.activity = act_rows;
+            ex.replication_position = rep_pos orelse "";
+            ex.last_commit_position = self.last_commit_position orelse "";
+            ex.lock_ctx = self;
+            ex.lock_hook = sessionLockHook;
+            ex.max_cte_iterations = self.db.opts.max_cte_iterations;
+            ex.max_cte_rows = self.db.opts.max_cte_rows;
+            ex.query_memory_bytes = self.db.opts.query_memory_bytes;
+            ex.query_temp_dir = self.db.opts.query_temp_dir;
+
+            const er = ex.executeStatement(parsed.stmt) catch |err| {
+                // Statement-level atomic rollback
+                self.overlay.rollbackTo(overlay_mark) catch {};
+                self.db.lock_mgr.restore(&self.locks, lock_mark);
+                if (ex.catalog_dirty) {
+                    if (is_ddl or parsed.stmt == .pragma) {
+                        self.db.catalog.deinit();
+                        self.db.catalog = Catalog.init(self.allocator) catch unreachable;
+                        self.db.catalog.loadFromLSM(self.db.lsm, self.db.lsm.currentSequence()) catch {};
+                    }
+                }
+                if (err == error.Deadlock) {
+                    self.rollback();
+                } else if (self.in_tx and self.dialect == .postgres) {
+                    self.tx_aborted = true;
+                }
+                return err;
+            };
+            self.last_insert_rowid = sinfo.last_insert_rowid;
+            self.changes = sinfo.changes;
+            self.found_rows = sinfo.found_rows;
+            if (ex.catalog_dirty) {
+                self.tx_catalog_dirty = true;
+                self.db.catalog.version +%= 1;
+            }
+            break :blk er;
+        };
+        errdefer res.deinit();
+
+        // Commit immediately if autocommit statement
+        if (implicit_tx) {
+            var muts: std.ArrayList(lsm_mod.Mutation) = .empty;
+            defer muts.deinit(self.allocator);
+            var owned_bufs: std.ArrayList([]u8) = .empty;
+            defer {
+                for (owned_bufs.items) |b| self.allocator.free(b);
+                owned_bufs.deinit(self.allocator);
+            }
+            const om = try self.overlay.buildMutations(self.allocator);
+            defer self.allocator.free(om);
+            try muts.appendSlice(self.allocator, om);
+            if (self.tx_catalog_dirty) {
+                try self.db.catalog.encodeCatalogMutations(
+                    self.allocator,
+                    &muts,
+                    &owned_bufs,
+                    !self.db.opts.disable_autoincrement_persistence,
+                );
+            }
+            if (muts.items.len > 0) {
+                // Release catalog_mu before proposing through Raft so state-machine
+                // apply can reload catalog on this thread without self-deadlocking.
+                if (catalog_locked) {
+                    catalog_locked = false;
+                    if (is_ddl) self.db.catalog_mu.unlock(self.db.io) else self.db.catalog_mu.unlockShared(self.db.io);
+                }
+                if (self.db.replication) |rep| {
+                    const pos = try rep.propose_wal(rep.ctx, muts.items, true);
+                    if (self.last_commit_position) |old| self.allocator.free(old);
+                    self.last_commit_position = pos;
+                    res.commit_position = try self.allocator.dupe(u8, pos);
+                } else {
+                    _ = try self.db.lsm.writeBatch(muts.items);
+                }
+            }
+            self.overlay.clear();
+            self.db.lock_mgr.releaseAll(&self.locks);
+            self.tx_catalog_dirty = false;
+        }
+        return res;
+    }
+
+    fn makeSessionInfo(self: *const Session) functions.SessionInfo {
+        return .{
+            .dialect = self.dialect,
+            .database = self.database_name,
+            .current_schema = self.current_schema,
+            .user = self.user_name,
+            .connection_id = self.session_id,
+            .last_insert_rowid = self.last_insert_rowid,
+            .changes = self.changes,
+            .found_rows = self.found_rows,
+            .collation = self.db.catalog.collation,
+            .now_ns = @intCast(Io.Clock.real.now(self.db.io).nanoseconds),
+            .io = self.db.io,
+        };
+    }
+
+    fn sessionLockHook(ctx_ptr: *anyopaque, kind: executor_mod.LockRequestKind, key: []const u8, wait_policy: ast.LockWaitPolicy) anyerror!bool {
+        const self: *Session = @ptrCast(@alignCast(ctx_ptr));
+        // Lock-free fast path for implicit-tx catalog_shared reads when no exclusive DDL lock exists
+        // (catalog_mu.lockShared is already held for the entire statement!).
+        if (kind == .catalog_shared and !self.in_tx and self.db.lock_mgr.catalog_exclusive_count.load(.acquire) == 0) {
+            return true;
+        }
+        const mode: locking.LockMode = switch (kind) {
+            .catalog_shared, .row_shared => .shared,
+            .catalog_exclusive, .row_exclusive => .exclusive,
+        };
+        return self.db.lock_mgr.acquire(&self.locks, key, mode, wait_policy);
+    }
+
+    /// Opens an incremental RowCursor that streams eligible single-table SELECT scans directly
+    /// from an LSM StreamingIterator with O(1) memory, falling back to ExecResult for other queries.
+    pub fn openCursor(self: *Session, sql_text: []const u8, params: []const Value) !RowCursor {
+        // Only try streaming fast-path when no uncommitted overlay writes exist & no params
+        if (self.overlay.writes.items.len == 0 and params.len == 0 and !self.tx_aborted) {
+            if (try self.tryOpenStreamingCursor(sql_text)) |cur| {
+                return cur;
+            }
+        }
+        const res = try self.exec(sql_text, params);
+        return .{ .buffered = .{ .res = res, .pos = 0 } };
+    }
+
+    fn tryOpenStreamingCursor(self: *Session, sql_text: []const u8) !?RowCursor {
+        var parsed = parser.parse(self.allocator, sql_text, .{
+            .dialect = self.dialect,
+            .mysql_quoting = self.mysql_quoting,
+        }) catch return null;
+        errdefer parsed.deinit();
+
+        if (parsed.stmt != .query) {
+            parsed.deinit();
+            return null;
+        }
+        const q = parsed.stmt.query;
+        if (q.ctes.len > 0 or q.body != .select or q.order_by.len > 0 or q.locking.mode != .none) {
+            parsed.deinit();
+            return null;
+        }
+        const sel = q.body.select;
+        if (sel.distinct or sel.calc_found_rows or sel.group_by.len > 0 or sel.having != null or sel.windows.len > 0 or sel.order_by.len > 0 or sel.locking.mode != .none) {
+            parsed.deinit();
+            return null;
+        }
+        // Only stream full-table scans (WHERE == null); let indexed/filtered queries use the optimizer in Executor!
+        if (sel.where != null) {
+            parsed.deinit();
+            return null;
+        }
+        const fr = sel.from orelse {
+            parsed.deinit();
+            return null;
+        };
+        if (fr.* != .table) {
+            parsed.deinit();
+            return null;
+        }
+        const tref = fr.table;
+        for (sel.columns) |it| {
+            switch (it) {
+                .star, .qualified_star => {},
+                .expr => |ex| if (!exprIsStreamable(ex.expr)) {
+                    parsed.deinit();
+                    return null;
+                },
+            }
+        }
+
+        // Snapshot catalog table metadata under shared lock
+        self.db.catalog_mu.lockSharedUncancelable(self.db.io);
+        const canon = Catalog.canonicalName(self.allocator, tref.schema, tref.name, self.current_schema) catch {
+            self.db.catalog_mu.unlockShared(self.db.io);
+            parsed.deinit();
+            return null;
+        };
+        defer self.allocator.free(canon);
+        const tbl_ptr = self.db.catalog.getTable(canon) orelse {
+            self.db.catalog_mu.unlockShared(self.db.io);
+            parsed.deinit();
+            return null;
+        };
+        if (tbl_ptr.temporary) {
+            self.db.catalog_mu.unlockShared(self.db.io);
+            parsed.deinit();
+            return null;
+        }
+        var tbl_copy = tbl_ptr.clone(self.allocator) catch {
+            self.db.catalog_mu.unlockShared(self.db.io);
+            parsed.deinit();
+            return null;
+        };
+        const db_coll = self.db.catalog.collation;
+        self.db.catalog_mu.unlockShared(self.db.io);
+        errdefer tbl_copy.deinit(self.allocator);
+
+        // Evaluate LIMIT / OFFSET if present
+        var sinfo = functions.SessionInfo{
+            .dialect = self.dialect,
+            .io = self.db.io,
+            .current_schema = self.current_schema,
+            .database = self.database_name,
+            .user = self.user_name,
+            .last_insert_rowid = self.last_insert_rowid,
+            .changes = self.changes,
+            .found_rows = self.found_rows,
+            .collation = db_coll,
+        };
+        const ectx = expr_mod.EvalContext{
+            .allocator = self.allocator,
+            .session = &sinfo,
+            .user_vars = &self.user_vars,
+        };
+        var limit_opt: ?usize = null;
+        if (q.limit orelse sel.limit) |le| {
+            var lv = expr_mod.evalExpr(&ectx, le) catch {
+                tbl_copy.deinit(self.allocator);
+                parsed.deinit();
+                return null;
+            };
+            defer lv.deinit(self.allocator);
+            const li = lv.toInt64() catch {
+                tbl_copy.deinit(self.allocator);
+                parsed.deinit();
+                return null;
+            };
+            limit_opt = @intCast(@max(li, 0));
+        }
+        var offset_rem: usize = 0;
+        if (q.offset orelse sel.offset) |oe| {
+            var ov = expr_mod.evalExpr(&ectx, oe) catch {
+                tbl_copy.deinit(self.allocator);
+                parsed.deinit();
+                return null;
+            };
+            defer ov.deinit(self.allocator);
+            const oi = ov.toInt64() catch {
+                tbl_copy.deinit(self.allocator);
+                parsed.deinit();
+                return null;
+            };
+            offset_rem = @intCast(@max(oi, 0));
+        }
+
+        // Build output ResultColumn headers
+        var cols: std.ArrayList(result_mod.ResultColumn) = .empty;
+        errdefer {
+            for (cols.items) |*c| c.deinit(self.allocator);
+            cols.deinit(self.allocator);
+        }
+        for (sel.columns) |it| {
+            switch (it) {
+                .star, .qualified_star => {
+                    for (tbl_copy.columns.items) |c| {
+                        try cols.append(self.allocator, .{
+                            .name = try self.allocator.dupe(u8, c.name),
+                            .table_name = try self.allocator.dupe(u8, tbl_copy.name),
+                            .type_spec = c.type_spec,
+                        });
+                    }
+                },
+                .expr => |ex| {
+                    const col_name: []const u8 = if (ex.alias) |a| a else switch (ex.expr.*) {
+                        .column_ref => |col| col.column,
+                        else => if (ex.raw_text.len > 0) ex.raw_text else "?column?",
+                    };
+                    var ts = value_mod.TypeSpec{};
+                    var tname: []u8 = &.{};
+                    if (ex.expr.* == .column_ref) {
+                        if (tbl_copy.findColumnIndex(ex.expr.column_ref.column)) |ci| {
+                            ts = tbl_copy.columns.items[ci].type_spec;
+                            tname = try self.allocator.dupe(u8, tbl_copy.name);
+                        }
+                    }
+                    try cols.append(self.allocator, .{
+                        .name = try self.allocator.dupe(u8, col_name),
+                        .table_name = tname,
+                        .type_spec = ts,
+                    });
+                },
+            }
+        }
+
+        const owns_snap = self.consistent_snapshot == null;
+        const snap = self.consistent_snapshot orelse try self.db.lsm.snapshot();
+        errdefer if (owns_snap) self.db.lsm.releaseSnapshot(snap);
+
+        const pfx = tbl_copy.rowPrefix();
+        const end = tbl_copy.rowRangeEnd();
+        const sit = try self.db.lsm.newStreamingIterator(self.allocator, snap, &pfx, &end);
+
+        return .{
+            .streaming = .{
+                .allocator = self.allocator,
+                .session = self,
+                .parsed = parsed,
+                .table = tbl_copy,
+                .alias = tref.alias orelse tref.name,
+                .db_collation = db_coll,
+                .columns = cols,
+                .iter = sit,
+                .snap = snap,
+                .owns_snap = owns_snap,
+                .limit_remaining = limit_opt,
+                .offset_remaining = offset_rem,
+                .rows_emitted = 0,
+            },
+        };
+    }
+
+    /// Atomic bulk insert of rows into `table_name` in one transaction.
+    pub fn bulkInsert(self: *Session, table_name: []const u8, columns: []const []const u8, rows: []const []const Value) !i64 {
+        const was_in_tx = self.in_tx;
+        if (!was_in_tx) try self.begin(.{});
+        errdefer if (!was_in_tx) self.rollback();
+
+        // Build parameterized INSERT statement
+        var sql_buf: std.ArrayList(u8) = .empty;
+        defer sql_buf.deinit(self.allocator);
+        try sql_buf.appendSlice(self.allocator, "INSERT INTO ");
+        try sql_buf.appendSlice(self.allocator, table_name);
+        if (columns.len > 0) {
+            try sql_buf.appendSlice(self.allocator, " (");
+            for (columns, 0..) |c, i| {
+                if (i > 0) try sql_buf.appendSlice(self.allocator, ", ");
+                try sql_buf.appendSlice(self.allocator, c);
+            }
+            try sql_buf.append(self.allocator, ')');
+        }
+        try sql_buf.appendSlice(self.allocator, " VALUES (");
+        const ncols = if (columns.len > 0) columns.len else if (rows.len > 0) rows[0].len else 0;
+        for (0..ncols) |i| {
+            if (i > 0) try sql_buf.appendSlice(self.allocator, ", ");
+            try sql_buf.append(self.allocator, '?');
+        }
+        try sql_buf.append(self.allocator, ')');
+
+        var parsed = try parser.parse(self.allocator, sql_buf.items, .{
+            .dialect = self.dialect,
+            .mysql_quoting = self.mysql_quoting,
+        });
+        defer parsed.deinit();
+
+        var total: i64 = 0;
+        for (rows) |row| {
+            var r = try self.execParsed(&parsed, row);
+            total += r.affected_rows;
+            r.deinit();
+        }
+        if (!was_in_tx) try self.commit(.default);
+        return total;
+    }
+};
+
+fn exprIsStreamable(e: *const ast.Expr) bool {
+    return switch (e.*) {
+        .null_lit, .bool_lit, .int_lit, .uint_lit, .float_lit, .decimal_lit, .string_lit, .blob_lit, .column_ref, .param, .user_var, .sys_var => true,
+        .unary => |u| exprIsStreamable(u.operand),
+        .binary => |b| exprIsStreamable(b.left) and exprIsStreamable(b.right),
+        .between => |b| exprIsStreamable(b.expr) and exprIsStreamable(b.low) and exprIsStreamable(b.high),
+        .is_null => |n| exprIsStreamable(n.expr),
+        .cast => |c| exprIsStreamable(c.expr),
+        .collate => |c| exprIsStreamable(c.expr),
+        .like => |l| exprIsStreamable(l.expr) and exprIsStreamable(l.pattern),
+        .case_expr => |c| {
+            if (c.operand) |op| if (!exprIsStreamable(op)) return false;
+            for (c.whens) |w| if (!exprIsStreamable(w.cond) or !exprIsStreamable(w.result)) return false;
+            if (c.else_expr) |ee| if (!exprIsStreamable(ee)) return false;
+            return true;
+        },
+        .func_call => |fc| {
+            if (fc.over != null or fc.filter != null or fc.distinct or fc.star) return false;
+            if (isAggregateName(fc.name)) return false;
+            for (fc.args) |a| if (!exprIsStreamable(a)) return false;
+            return true;
+        },
+        else => false,
+    };
+}
+
+fn isAggregateName(name: []const u8) bool {
+    const aggs = [_][]const u8{ "COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT", "STRING_AGG", "ARRAY_AGG", "JSON_ARRAYAGG", "JSON_OBJECTAGG", "BIT_AND", "BIT_OR", "BIT_XOR", "STD", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP", "BOOL_AND", "BOOL_OR", "EVERY" };
+    for (aggs) |a| if (std.ascii.eqlIgnoreCase(name, a)) return true;
+    return false;
+}
+
+pub const RowCursor = union(enum) {
+    streaming: StreamingCursor,
+    buffered: BufferedCursor,
+
+    pub const BufferedCursor = struct {
+        res: ExecResult,
+        pos: usize = 0,
+    };
+
+    pub const StreamingCursor = struct {
+        allocator: std.mem.Allocator,
+        session: *Session,
+        parsed: ast.ParsedStatement,
+        table: catalog_mod.TableInfo,
+        alias: []const u8,
+        db_collation: collation_mod.Collation,
+        columns: std.ArrayList(result_mod.ResultColumn),
+        iter: lsm_mod.StreamingIterator,
+        snap: u64,
+        owns_snap: bool,
+        limit_remaining: ?usize,
+        offset_remaining: usize,
+        rows_emitted: usize,
+    };
+
+    pub fn deinit(self: *RowCursor) void {
+        switch (self.*) {
+            .buffered => |*b| b.res.deinit(),
+            .streaming => |*s| {
+                s.iter.deinit();
+                if (s.owns_snap) s.session.db.lsm.releaseSnapshot(s.snap);
+                for (s.columns.items) |*c| c.deinit(s.allocator);
+                s.columns.deinit(s.allocator);
+                s.table.deinit(s.allocator);
+                s.parsed.deinit();
+            },
+        }
+    }
+
+    pub fn columns(self: *const RowCursor) []const result_mod.ResultColumn {
+        return switch (self.*) {
+            .buffered => |*b| b.res.columns.items,
+            .streaming => |*s| s.columns.items,
+        };
+    }
+
+    pub fn isStreaming(self: *const RowCursor) bool {
+        return self.* == .streaming;
+    }
+
+    pub fn affectedRows(self: *const RowCursor) i64 {
+        return switch (self.*) {
+            .buffered => |*b| b.res.affected_rows,
+            .streaming => 0,
+        };
+    }
+
+    pub fn lastInsertId(self: *const RowCursor) i64 {
+        return switch (self.*) {
+            .buffered => |*b| b.res.last_insert_id,
+            .streaming => 0,
+        };
+    }
+
+    pub fn commitPosition(self: *const RowCursor) ?[]const u8 {
+        return switch (self.*) {
+            .buffered => |*b| b.res.commit_position,
+            .streaming => null,
+        };
+    }
+
+    pub fn rowsEmitted(self: *const RowCursor) usize {
+        return switch (self.*) {
+            .buffered => |*b| b.pos,
+            .streaming => |*s| s.rows_emitted,
+        };
+    }
+
+    /// Returns the next row (caller owns the returned slice and must call `value_mod.freeRow`
+    /// ONLY when `owned_row` is true; for buffered cursors, returns a borrowed slice to avoid cloning!).
+    pub const NextRow = struct {
+        values: []const Value,
+        owned: bool,
+    };
+
+    pub fn next(self: *RowCursor) !?NextRow {
+        switch (self.*) {
+            .buffered => |*b| {
+                if (b.pos >= b.res.rows.items.len) return null;
+                const r = b.res.rows.items[b.pos];
+                b.pos += 1;
+                return .{ .values = r, .owned = false };
+            },
+            .streaming => |*s| {
+                if (s.limit_remaining) |lim| if (lim == 0) return null;
+                while (s.iter.isValid()) {
+                    const raw_val = s.iter.value();
+                    if (s.offset_remaining > 0) {
+                        s.offset_remaining -= 1;
+                        try s.iter.advance();
+                        continue;
+                    }
+                    const decoded = try value_mod.decodeRow(s.allocator, raw_val, s.table.columns.items.len);
+                    defer value_mod.freeRow(s.allocator, decoded);
+
+                    const sel = s.parsed.stmt.query.body.select;
+                    const out_row = try s.allocator.alloc(Value, s.columns.items.len);
+                    @memset(out_row, .null_val);
+                    errdefer value_mod.freeRow(s.allocator, out_row);
+
+                    // Build bindings for expression evaluation
+                    const binds = try s.allocator.alloc(expr_mod.ColumnBinding, s.table.columns.items.len);
+                    defer s.allocator.free(binds);
+                    for (s.table.columns.items, 0..) |c, ci| {
+                        binds[ci] = .{
+                            .table = s.alias,
+                            .column = c.name,
+                            .value = decoded[ci],
+                            .collation = c.effectiveCollation(s.table.default_collation, s.db_collation),
+                        };
+                    }
+                    var sinfo = functions.SessionInfo{
+                        .dialect = s.session.dialect,
+                        .io = s.session.db.io,
+                        .current_schema = s.session.current_schema,
+                        .database = s.session.database_name,
+                        .user = s.session.user_name,
+                        .last_insert_rowid = s.session.last_insert_rowid,
+                        .changes = s.session.changes,
+                        .found_rows = s.session.found_rows,
+                        .collation = s.db_collation,
+                    };
+                    const ectx = expr_mod.EvalContext{
+                        .allocator = s.allocator,
+                        .bindings = binds,
+                        .session = &sinfo,
+                        .user_vars = &s.session.user_vars,
+                    };
+
+                    var out_i: usize = 0;
+                    for (sel.columns) |it| {
+                        switch (it) {
+                            .star, .qualified_star => {
+                                for (decoded) |v| {
+                                    out_row[out_i] = try v.clone(s.allocator);
+                                    out_i += 1;
+                                }
+                            },
+                            .expr => |ex| {
+                                out_row[out_i] = try expr_mod.evalExpr(&ectx, ex.expr);
+                                out_i += 1;
+                            },
+                        }
+                    }
+
+                    try s.iter.advance();
+                    if (s.limit_remaining) |*lim| lim.* -= 1;
+                    s.rows_emitted += 1;
+                    return .{ .values = out_row, .owned = true };
+                }
+                return null;
+            },
+        }
+    }
+};
+
+fn referencesActivityView(raw_sql: []const u8) bool {
+    if (raw_sql.len < 11) return false;
+    var i: usize = 0;
+    while (i < raw_sql.len) : (i += 1) {
+        const c = raw_sql[i];
+        if ((c == 'p' or c == 'P') and i + 11 <= raw_sql.len and std.ascii.eqlIgnoreCase(raw_sql[i .. i + 11], "processlist")) return true;
+        if ((c == 's' or c == 'S') and i + 13 <= raw_sql.len and std.ascii.eqlIgnoreCase(raw_sql[i .. i + 13], "stat_activity")) return true;
+    }
+    return false;
+}
+
+fn isDdlStmt(stmt: ast.Statement) bool {
+    return switch (stmt) {
+        .create_table, .drop_table, .rename_table, .alter_table, .create_index, .drop_index, .alter_index, .create_view, .drop_view, .alter_view, .create_trigger, .drop_trigger, .create_database, .drop_database, .analyze, .pragma => true,
+        else => false,
+    };
+}
+
+test "Database sessions, transactions, savepoints, isolation, backup, integrity, persistence across reopen" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const db_dir = try std.fmt.allocPrint(gpa, "{s}/db_test", .{path_buf[0..real_len]});
+    defer gpa.free(db_dir);
+
+    {
+        const db = try Database.open(gpa, std.testing.io, db_dir, .{ .disable_wal_sync = true, .deadlock_detection = true });
+        defer db.close() catch {};
+
+        const s1 = try db.newSession(.native);
+        defer s1.close();
+        const s2 = try db.newSession(.native);
+        defer s2.close();
+
+        var r0 = try s1.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)", &.{});
+        r0.deinit();
+        var r1 = try s1.exec("INSERT INTO accounts VALUES (1, 100), (2, 200)", &.{});
+        r1.deinit();
+
+        // Explicit transaction + savepoint rollback
+        var tb = try s1.exec("BEGIN", &.{});
+        tb.deinit();
+        var upd1 = try s1.exec("UPDATE accounts SET balance = 50 WHERE id = 1", &.{});
+        upd1.deinit();
+        var sp = try s1.exec("SAVEPOINT sp1", &.{});
+        sp.deinit();
+        var upd2 = try s1.exec("UPDATE accounts SET balance = 999 WHERE id = 2", &.{});
+        upd2.deinit();
+        var rb = try s1.exec("ROLLBACK TO SAVEPOINT sp1", &.{});
+        rb.deinit();
+
+        // s2 should still see committed 100 before s1 commits
+        var q2 = try s2.exec("SELECT balance FROM accounts WHERE id = 1", &.{});
+        defer q2.deinit();
+        try std.testing.expectEqual(@as(i64, 100), q2.rows.items[0][0].integer);
+
+        var cm = try s1.exec("COMMIT", &.{});
+        cm.deinit();
+
+        // Now s2 sees 50 for id=1 and 200 (rolled back savepoint) for id=2!
+        var q3 = try s2.exec("SELECT id, balance FROM accounts ORDER BY id", &.{});
+        defer q3.deinit();
+        try std.testing.expectEqual(@as(i64, 50), q3.rows.items[0][1].integer);
+        try std.testing.expectEqual(@as(i64, 200), q3.rows.items[1][1].integer);
+
+        const rep = try db.checkIntegrity();
+        try std.testing.expectEqual(@as(u64, 2), rep.rows_checked);
+    }
+
+    // Reopen and verify persistence!
+    {
+        const db = try Database.open(gpa, std.testing.io, db_dir, .{ .disable_wal_sync = true });
+        defer db.close() catch {};
+        var res = try db.exec("SELECT SUM(balance) FROM accounts", &.{});
+        defer res.deinit();
+        try std.testing.expectEqual(@as(i64, 250), res.rows.items[0][0].integer);
+    }
+}
