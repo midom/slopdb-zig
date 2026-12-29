@@ -41,6 +41,7 @@ pub const Options = struct {
     block_cache_size: usize = 128 * 1024 * 1024,
     block_cache_policy: BlockCachePolicy = .lru,
     block_cache_memory: BlockCacheMemory = .heap,
+    direct_io: bool = false,
     verify_sstable_changes: bool = false,
     verify_indexes_on_open: bool = false,
     max_open_files: usize = 500,

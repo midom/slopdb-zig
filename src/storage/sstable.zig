@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const crc32 = @import("../util/crc32.zig");
 const varint = @import("../util/varint.zig");
@@ -389,10 +390,29 @@ fn pointLeading(key: []const u8) u64 {
     return leading;
 }
 
+fn enableDirectIoOnFd(fd: std.posix.fd_t) bool {
+    if (comptime builtin.os.tag.isDarwin()) {
+        // macOS equivalent of O_DIRECT: F_NOCACHE avoids OS Unified Buffer Cache double-buffering,
+        // and F_RDAHEAD=0 disables speculative kernel read-ahead on random SSTable block reads.
+        const f_nocache: c_int = if (@hasDecl(std.c.F, "NOCACHE")) std.c.F.NOCACHE else 48;
+        const f_rdahead: c_int = if (@hasDecl(std.c.F, "RDAHEAD")) std.c.F.RDAHEAD else 45;
+        const r1 = std.c.fcntl(fd, f_nocache, @as(c_int, 1));
+        _ = std.c.fcntl(fd, f_rdahead, @as(c_int, 0));
+        return r1 != -1;
+    } else if (comptime builtin.os.tag == .linux) {
+        const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        if (flags < 0) return false;
+        const o_direct: c_int = @bitCast(std.c.O{ .DIRECT = true });
+        return std.c.fcntl(fd, std.c.F.SETFL, flags | o_direct) != -1;
+    }
+    return false;
+}
+
 pub const SSTableReader = struct {
     allocator: std.mem.Allocator,
     io: Io,
     file: Io.File,
+    direct_io: bool = false,
     file_num: u64,
     file_size: u64,
     filter: []u8,
@@ -581,6 +601,10 @@ pub const SSTableReader = struct {
     }
 
     pub fn open(allocator: std.mem.Allocator, io: Io, dir: Io.Dir, file_num: u64) !*SSTableReader {
+        return openWithOptions(allocator, io, dir, file_num, false);
+    }
+
+    pub fn openWithOptions(allocator: std.mem.Allocator, io: Io, dir: Io.Dir, file_num: u64, direct_io: bool) !*SSTableReader {
         var name_buf: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "{d}.sst", .{file_num});
         const file = try dir.openFile(io, name, .{});
@@ -720,11 +744,14 @@ pub const SSTableReader = struct {
             }
         }
 
+        const direct_io_active = if (direct_io) enableDirectIoOnFd(file.handle) else false;
+
         const reader = try allocator.create(SSTableReader);
         reader.* = .{
             .allocator = allocator,
             .io = io,
             .file = file,
+            .direct_io = direct_io_active,
             .file_num = file_num,
             .file_size = file_size,
             .filter = filter_buf,
@@ -755,6 +782,32 @@ pub const SSTableReader = struct {
         self.allocator.destroy(self);
     }
 
+    fn readRawPositional(self: *const SSTableReader, dst: []u8, offset: u64) !usize {
+        if (comptime builtin.os.tag == .linux) {
+            if (self.direct_io) {
+                const align_bytes: u64 = 4096;
+                const aligned_off = offset & ~(align_bytes - 1);
+                const lead: usize = @intCast(offset - aligned_off);
+                const total_unaligned = lead + dst.len;
+                const aligned_len = (total_unaligned + align_bytes - 1) & ~(align_bytes - 1);
+                var stack_aligned: [24576]u8 align(4096) = undefined;
+                var heap_aligned: ?[]align(4096) u8 = null;
+                defer if (heap_aligned) |ha| self.allocator.free(ha);
+                const buf: []u8 = if (aligned_len <= stack_aligned.len) stack_aligned[0..aligned_len] else blk: {
+                    const ha = try self.allocator.alignedAlloc(u8, .fromByteUnits(4096), aligned_len);
+                    heap_aligned = ha;
+                    break :blk ha;
+                };
+                const n = try self.file.readPositionalAll(self.io, buf, aligned_off);
+                if (n < lead) return 0;
+                const avail = @min(dst.len, n - lead);
+                @memcpy(dst[0..avail], buf[lead .. lead + avail]);
+                return avail;
+            }
+        }
+        return self.file.readPositionalAll(self.io, dst, offset);
+    }
+
     /// Disk read + verify + cache insert after caller already verified a cache miss
     /// (avoids double-probing `BlockCache` and double-counting `misses`!).
     pub fn readDataBlockPinnedAfterMiss(self: *const SSTableReader, handle: BlockHandle, bcache: ?*cache_mod.BlockCache) !cache_mod.PinnedBlock {
@@ -780,7 +833,7 @@ pub const SSTableReader = struct {
             break :blk hb;
         };
 
-        const n = try self.file.readPositionalAll(self.io, disk_buf, handle.offset);
+        const n = try self.readRawPositional(disk_buf, handle.offset);
         if (n != disk_buf.len) return error.CorruptBlock;
 
         const payload = disk_buf[0 .. disk_buf.len - 5];
@@ -851,7 +904,7 @@ pub const SSTableReader = struct {
         }
         const disk_buf = try self.allocator.alloc(u8, @intCast(handle.size));
         defer self.allocator.free(disk_buf);
-        const n = try self.file.readPositionalAll(self.io, disk_buf, handle.offset);
+        const n = try self.readRawPositional(disk_buf, handle.offset);
         if (n != disk_buf.len) return error.CorruptBlock;
 
         const payload = disk_buf[0 .. disk_buf.len - 5];
@@ -1492,4 +1545,12 @@ test "SSTable write, open, point lookup, iterate, verifyIntegrity" {
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 100), count);
+
+    // Direct I/O mode (F_NOCACHE + F_RDAHEAD=0 on macOS, O_DIRECT on Linux)
+    const dio_reader = try SSTableReader.openWithOptions(gpa, std.testing.io, tmp.dir, 7, true);
+    defer dio_reader.deinit();
+    const dio_hit = try dio_reader.get(gpa, "user-00077", 200, null);
+    defer if (dio_hit.value) |v| gpa.free(v);
+    try std.testing.expect(dio_hit.found and !dio_hit.deleted);
+    try std.testing.expectEqualStrings("payload-value-for-user-00077", dio_hit.value.?);
 }

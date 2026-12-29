@@ -38,7 +38,7 @@ pub const BENCH_USAGE =
     \\Usage: zlopdb bench <subcommand> [options]
     \\
     \\Subcommands:
-    \\  select   [--rows N] [--queries N] [--threads N] [--seconds S] [--warmup S] [--keys-per-query N] [--row-bytes N] [--kv] [--zipf THETA] [--cache-bytes N] [--reuse-results] [--dir PATH] [--mmap-cache] [--mysql host:port] [--postgres host:port] [--user U]
+    \\  select   [--rows N] [--queries N] [--threads N] [--seconds S] [--warmup S] [--keys-per-query N] [--row-bytes N] [--kv] [--zipf THETA] [--cache-bytes N] [--reuse-results] [--dir PATH] [--mmap-cache] [--direct-io] [--mysql host:port] [--postgres host:port] [--user U]
     \\  write    [--rows N] [--batch N] [--threads N] [--workload insert-sequential|insert-random|update-random] [--dir PATH] [--no-wal-fsync] [--mmap-cache]
     \\  tpcc     [--warehouses N] [--txns N] [--dir PATH] [--no-wal-fsync]
     \\  tpch     [--scale F] [--dir PATH] [--query Q1..Q22]
@@ -129,6 +129,7 @@ pub const SelectBenchConfig = struct {
     reuse_results: bool = false,
     dir: ?[]const u8 = null,
     mmap_cache: bool = false,
+    direct_io: bool = false,
     mysql_addr: ?[]const u8 = null,
     postgres_addr: ?[]const u8 = null,
     user: []const u8 = "slopdb",
@@ -195,6 +196,8 @@ pub fn runSelectBench(allocator: std.mem.Allocator, io: Io, args: []const []cons
             cfg.dir = args[i];
         } else if (std.mem.eql(u8, args[i], "--mmap-cache")) {
             cfg.mmap_cache = true;
+        } else if (std.mem.eql(u8, args[i], "--direct-io")) {
+            cfg.direct_io = true;
         } else if (std.mem.eql(u8, args[i], "--mysql") and i + 1 < args.len) {
             i += 1;
             cfg.mysql_addr = args[i];
@@ -802,6 +805,7 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
         .max_seek_compaction = 0, // pure read benchmark: don't mutate SSTables mid-measurement
     };
     if (cfg.mmap_cache) opts.block_cache_memory = .mmap;
+    if (cfg.direct_io) opts.direct_io = true;
     if (cfg.cache_bytes) |cb| opts.block_cache_size = cb;
 
     const open_t0 = Io.Clock.awake.now(io).nanoseconds;
@@ -817,11 +821,12 @@ pub fn execConcurrentPointReadBench(allocator: std.mem.Allocator, io: Io, cfg: S
         total_sst_files += lv.file_count;
     }
     if (verbose) {
-        printOut(allocator, "selectbench: opened DB in {d:.1} ms ({d} SSTables, {d:.2} GB on disk, cache={d:.1} MB)\n", .{
+        printOut(allocator, "selectbench: opened DB in {d:.1} ms ({d} SSTables, {d:.2} GB on disk, cache={d:.1} MB{s})\n", .{
             open_ms,
             total_sst_files,
             @as(f64, @floatFromInt(total_sst_bytes)) / (1024.0 * 1024.0 * 1024.0),
             @as(f64, @floatFromInt(opts.block_cache_size)) / (1024.0 * 1024.0),
+            if (opts.direct_io) ", direct_io=on" else "",
         });
     }
 
@@ -1133,6 +1138,7 @@ pub fn execSelectBench(allocator: std.mem.Allocator, io: Io, cfg: SelectBenchCon
 
     var opts = lsm_mod.Options{ .disable_wal_sync = true };
     if (cfg.mmap_cache) opts.block_cache_memory = .mmap;
+    if (cfg.direct_io) opts.direct_io = true;
     if (cfg.cache_bytes) |cb| opts.block_cache_size = cb;
 
     const db = try Database.open(allocator, io, dir_path, opts);
@@ -1238,6 +1244,7 @@ pub const WriteBenchConfig = struct {
     dir: ?[]const u8 = null,
     no_wal_fsync: bool = false,
     mmap_cache: bool = false,
+    direct_io: bool = false,
 };
 
 pub fn runWriteBench(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
@@ -1269,6 +1276,8 @@ pub fn runWriteBench(allocator: std.mem.Allocator, io: Io, args: []const []const
             cfg.no_wal_fsync = true;
         } else if (std.mem.eql(u8, args[i], "--mmap-cache")) {
             cfg.mmap_cache = true;
+        } else if (std.mem.eql(u8, args[i], "--direct-io")) {
+            cfg.direct_io = true;
         }
     }
     try execWriteBench(allocator, io, cfg, true);
@@ -1377,6 +1386,7 @@ pub fn execWriteBench(allocator: std.mem.Allocator, io: Io, cfg: WriteBenchConfi
 
     var opts = lsm_mod.Options{ .disable_wal_sync = cfg.no_wal_fsync };
     if (cfg.mmap_cache) opts.block_cache_memory = .mmap;
+    if (cfg.direct_io) opts.direct_io = true;
 
     const db = try Database.open(allocator, io, dir_path, opts);
     defer db.close() catch {};

@@ -210,6 +210,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, argv: []const []const u8) !CliCon
             cfg.db_opts.block_cache_size = try std.fmt.parseInt(usize, try nextVal(inline_val, argv, &i), 10);
         } else if (std.mem.eql(u8, flag_name, "mmap-cache")) {
             cfg.db_opts.block_cache_memory = .mmap;
+        } else if (std.mem.eql(u8, flag_name, "direct-io")) {
+            cfg.db_opts.direct_io = boolVal(inline_val);
         } else if (std.mem.eql(u8, flag_name, "query-memory")) {
             cfg.db_opts.query_memory_bytes = try std.fmt.parseInt(i64, try nextVal(inline_val, argv, &i), 10);
         } else if (std.mem.eql(u8, flag_name, "query-temp-dir")) {
@@ -1403,6 +1405,7 @@ const USAGE_TEXT =
     \\  --page-size <bytes>                SSTable block/page size (default 4096)
     \\  --block-cache-size <bytes>         Block cache size in bytes
     \\  --mmap-cache                       Use POSIX mmap slab-backed block cache
+    \\  --direct-io                        Bypass OS page cache on SSTable reads (F_NOCACHE on macOS, O_DIRECT on Linux)
     \\  --query-memory <bytes>             Memory limit before spilling sorts to disk
     \\  --query-temp-dir <dir>             Temp directory for external spill sorts
     \\  --query-timeout <ms>               Statement timeout in milliseconds

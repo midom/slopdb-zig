@@ -779,7 +779,7 @@ pub const LSMTree = struct {
             for (0..options_mod.max_levels) |lv| {
                 for (man.levels[lv].items) |fm| {
                     if (fm.number > max_file_num) max_file_num = fm.number;
-                    const reader = try sstable_mod.SSTableReader.open(self.allocator, self.io, self.dir, fm.number);
+                    const reader = try sstable_mod.SSTableReader.openWithOptions(self.allocator, self.io, self.dir, fm.number, self.opts.direct_io);
                     errdefer reader.deinit();
                     if (reader.file_size != fm.file_size) return error.CorruptManifest;
                     if (reader.meta.max_seq > self.seq_num.load(.monotonic)) self.seq_num.store(reader.meta.max_seq, .release);
@@ -797,7 +797,7 @@ pub const LSMTree = struct {
             // Recover all *.sst into L0
             std.mem.sort(u64, sst_nums.items, {}, std.sort.asc(u64));
             for (sst_nums.items) |num| {
-                const reader = try sstable_mod.SSTableReader.open(self.allocator, self.io, self.dir, num);
+                const reader = try sstable_mod.SSTableReader.openWithOptions(self.allocator, self.io, self.dir, num, self.opts.direct_io);
                 errdefer reader.deinit();
                 if (reader.meta.max_seq > self.seq_num.load(.monotonic)) self.seq_num.store(reader.meta.max_seq, .release);
                 try self.readers.put(num, reader);
@@ -896,7 +896,7 @@ pub const LSMTree = struct {
         var opened: usize = 0;
         errdefer for (new_readers[0..opened]) |r| r.deinit();
         for (infos, 0..) |info, i| {
-            new_readers[i] = try sstable_mod.SSTableReader.open(self.allocator, self.io, self.dir, info.file_num);
+            new_readers[i] = try sstable_mod.SSTableReader.openWithOptions(self.allocator, self.io, self.dir, info.file_num, self.opts.direct_io);
             opened += 1;
         }
 
@@ -1713,7 +1713,7 @@ pub const LSMTree = struct {
         }
         var info = try writer.finish(!self.opts.disable_wal_sync);
         defer info.deinit(self.allocator);
-        const reader = try sstable_mod.SSTableReader.open(self.allocator, self.io, self.dir, sst_num);
+        const reader = try sstable_mod.SSTableReader.openWithOptions(self.allocator, self.io, self.dir, sst_num, self.opts.direct_io);
         errdefer reader.deinit();
 
         var old_wal: ?u64 = null;
@@ -4546,7 +4546,7 @@ pub const LSMTree = struct {
         var opened_count: usize = 0;
         errdefer for (new_readers[0..opened_count]) |r| r.deinit();
         for (new_files, 0..) |nf, i| {
-            new_readers[i] = try sstable_mod.SSTableReader.open(self.allocator, self.io, self.dir, nf.number);
+            new_readers[i] = try sstable_mod.SSTableReader.openWithOptions(self.allocator, self.io, self.dir, nf.number, self.opts.direct_io);
             opened_count += 1;
         }
 
@@ -4666,7 +4666,7 @@ pub const LSMTree = struct {
             }
             for (new_files) |nf_val| {
                 var nf = nf_val;
-                const reader = try sstable_mod.SSTableReader.open(self.allocator, self.io, self.dir, nf.number);
+                const reader = try sstable_mod.SSTableReader.openWithOptions(self.allocator, self.io, self.dir, nf.number, self.opts.direct_io);
                 nf.reader_ptr = reader;
                 try self.readers.put(nf.number, reader);
                 try self.levels[bottom].append(self.allocator, nf);
