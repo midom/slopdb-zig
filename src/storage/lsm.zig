@@ -382,6 +382,219 @@ pub const LsmReaderSlot = struct {
     pinned_seq: std.atomic.Value(u64),
 };
 
+const max_io_wave: usize = 128;
+
+const IoWaveItem = struct {
+    reader: *const sstable_mod.SSTableReader,
+    blk_idx: usize,
+};
+
+const IoWave = struct {
+    items: []const IoWaveItem,
+    results: []?cache_mod.PinnedBlock,
+    bcache: ?*cache_mod.BlockCache,
+    seq: u64 = 0,
+    next_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    has_err: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    err_slot: ?anyerror = null,
+    active_helpers: usize = 0, // guarded by pool.mu
+    removed: bool = false, // guarded by pool.mu
+    done_cond: Io.Condition = Io.Condition.init,
+};
+
+/// Lazy-initialized parallel block I/O pool for multi-key (`IN (...)`) cache misses.
+/// Fans out deduplicated SSTable block reads across ~48 worker threads (plus the caller)
+/// so even low-concurrency SQL queries saturate high-QD NVMe SSDs (~250k+ random IOPS
+/// under F_NOCACHE/O_DIRECT) while imposing zero overhead on 100%-cached workloads.
+const BlockIoPool = struct {
+    const max_active_waves: usize = 64;
+
+    allocator: std.mem.Allocator,
+    io: Io,
+    mu: Io.Mutex = Io.Mutex.init,
+    cond: Io.Condition = Io.Condition.init,
+    stop: bool = false,
+    sleeping_workers: usize = 0,
+    waves: [max_active_waves]?*IoWave = @splat(null),
+    active_wave_count: usize = 0,
+    next_wave_seq: u64 = 0,
+    threads: []std.Thread,
+    worker_args: []WorkerArg,
+
+    const WorkerArg = struct {
+        pool: *BlockIoPool,
+        wid: usize,
+    };
+
+    fn create(allocator: std.mem.Allocator, io: Io, nworkers: usize) !*BlockIoPool {
+        const pool = try allocator.create(BlockIoPool);
+        errdefer allocator.destroy(pool);
+        const threads = try allocator.alloc(std.Thread, nworkers);
+        errdefer allocator.free(threads);
+        const wargs = try allocator.alloc(WorkerArg, nworkers);
+        errdefer allocator.free(wargs);
+
+        pool.* = .{
+            .allocator = allocator,
+            .io = io,
+            .threads = threads,
+            .worker_args = wargs,
+        };
+
+        var spawned: usize = 0;
+        errdefer {
+            pool.mu.lockUncancelable(io);
+            pool.stop = true;
+            pool.cond.broadcast(io);
+            pool.mu.unlock(io);
+            for (threads[0..spawned]) |th| th.join();
+        }
+        for (0..nworkers) |i| {
+            wargs[i] = .{ .pool = pool, .wid = i };
+            threads[i] = try std.Thread.spawn(.{}, workerMain, .{&wargs[i]});
+            spawned += 1;
+        }
+        return pool;
+    }
+
+    fn deinit(self: *BlockIoPool) void {
+        {
+            self.mu.lockUncancelable(self.io);
+            self.stop = true;
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+        }
+        for (self.threads) |th| th.join();
+        self.allocator.free(self.worker_args);
+        self.allocator.free(self.threads);
+        self.allocator.destroy(self);
+    }
+
+    inline fn processWaveItems(wave: *IoWave) void {
+        while (true) {
+            const idx = wave.next_idx.fetchAdd(1, .monotonic);
+            if (idx >= wave.items.len) break;
+            const it = wave.items[idx];
+            if (it.reader.readDataBlockPinnedAfterMissWithSlot(
+                it.reader.point_index_cold[it.blk_idx].handle(),
+                wave.bcache,
+                &it.reader.point_index[it.blk_idx].cached_slot,
+            )) |pinned| {
+                wave.results[idx] = pinned;
+            } else |e| {
+                if (!wave.has_err.swap(true, .acq_rel)) {
+                    wave.err_slot = e;
+                }
+            }
+        }
+    }
+
+    fn workerMain(arg: *const WorkerArg) void {
+        const self = arg.pool;
+        self.mu.lockUncancelable(self.io);
+        while (!self.stop) {
+            var found_wave: ?*IoWave = null;
+            if (self.active_wave_count > 0) {
+                var best_seq: u64 = std.math.maxInt(u64);
+                for (self.waves) |w_opt| {
+                    if (w_opt) |w| {
+                        if (w.seq < best_seq and w.next_idx.load(.monotonic) < w.items.len) {
+                            best_seq = w.seq;
+                            found_wave = w;
+                        }
+                    }
+                }
+                if (found_wave) |w| {
+                    w.active_helpers += 1;
+                }
+            }
+            if (found_wave) |w| {
+                self.mu.unlock(self.io);
+                processWaveItems(w);
+                self.mu.lockUncancelable(self.io);
+                w.active_helpers -= 1;
+                if (w.removed and w.active_helpers == 0) {
+                    w.done_cond.signal(self.io);
+                }
+            } else {
+                self.sleeping_workers += 1;
+                self.cond.wait(self.io, &self.mu) catch break;
+                self.sleeping_workers -= 1;
+            }
+        }
+        self.mu.unlock(self.io);
+    }
+
+    fn readWave(
+        self: *BlockIoPool,
+        items: []const IoWaveItem,
+        results: []?cache_mod.PinnedBlock,
+        bcache: ?*cache_mod.BlockCache,
+    ) !void {
+        var wave = IoWave{
+            .items = items,
+            .results = results,
+            .bcache = bcache,
+        };
+
+        var reg_slot: ?usize = null;
+        {
+            self.mu.lockUncancelable(self.io);
+            for (0..max_active_waves) |s| {
+                if (self.waves[s] == null) {
+                    self.next_wave_seq +%= 1;
+                    wave.seq = self.next_wave_seq;
+                    self.waves[s] = &wave;
+                    self.active_wave_count += 1;
+                    reg_slot = s;
+                    break;
+                }
+            }
+            if (reg_slot != null and self.sleeping_workers > 0) {
+                const want_wake = items.len - 1;
+                if (want_wake >= self.sleeping_workers or want_wake >= 8) {
+                    self.cond.broadcast(self.io);
+                } else {
+                    for (0..want_wake) |_| self.cond.signal(self.io);
+                }
+            }
+            self.mu.unlock(self.io);
+        }
+
+        // Caller participates directly in lock-free block claims alongside pool workers
+        processWaveItems(&wave);
+
+        if (reg_slot) |s| {
+            self.mu.lockUncancelable(self.io);
+            self.waves[s] = null;
+            self.active_wave_count -= 1;
+            wave.removed = true;
+            while (wave.active_helpers > 0) {
+                wave.done_cond.wait(self.io, &self.mu) catch break;
+            }
+            self.mu.unlock(self.io);
+        }
+
+        if (wave.has_err.load(.acquire)) {
+            return wave.err_slot.?;
+        }
+    }
+};
+
+const IntBlockTarget = struct {
+    reader: *const sstable_mod.SSTableReader,
+    blk_idx: usize,
+    key_u64: u64,
+    est_frac: u8,
+};
+
+const VarBlockTarget = struct {
+    reader: *const sstable_mod.SSTableReader,
+    blk_idx: usize,
+    key_idx: usize,
+    est_frac: u8,
+};
+
 pub const LSMTree = struct {
     allocator: std.mem.Allocator,
     io: Io,
@@ -430,6 +643,8 @@ pub const LSMTree = struct {
     levels: [options_mod.max_levels]std.ArrayList(FileMeta),
     readers: std.AutoHashMap(u64, *sstable_mod.SSTableReader),
     block_cache: *cache_mod.BlockCache,
+    block_io_pool_mu: Io.Mutex,
+    block_io_pool: std.atomic.Value(?*BlockIoPool),
     has_any_range_deletes: std.atomic.Value(bool),
 
     seq_num: std.atomic.Value(u64),
@@ -553,6 +768,8 @@ pub const LSMTree = struct {
             .levels = @splat(.empty),
             .readers = std.AutoHashMap(u64, *sstable_mod.SSTableReader).init(allocator),
             .block_cache = bc,
+            .block_io_pool_mu = Io.Mutex.init,
+            .block_io_pool = std.atomic.Value(?*BlockIoPool).init(null),
             .has_any_range_deletes = std.atomic.Value(bool).init(false),
             .seq_num = std.atomic.Value(u64).init(0),
             .file_num = std.atomic.Value(u64).init(1),
@@ -650,7 +867,256 @@ pub const LSMTree = struct {
         }
     }
 
+    fn getOrInitBlockIoPool(self: *LSMTree) ?*BlockIoPool {
+        if (self.block_io_pool.load(.acquire)) |p| return p;
+        self.block_io_pool_mu.lockUncancelable(self.io);
+        defer self.block_io_pool_mu.unlock(self.io);
+        if (self.block_io_pool.load(.monotonic)) |p| return p;
+        const cpus = std.Thread.getCpuCount() catch 8;
+        const nworkers = @min(@as(usize, 48), @max(@as(usize, 8), cpus * 3));
+        const p = BlockIoPool.create(self.allocator, self.io, nworkers) catch return null;
+        self.block_io_pool.store(p, .release);
+        return p;
+    }
+
+    fn flushDeferredIntMisses(
+        self: *LSMTree,
+        allocator: std.mem.Allocator,
+        prefix12: *const [12]u8,
+        misses: []IntBlockTarget,
+        snap: u64,
+        reader_slot: ?usize,
+        ctx: anytype,
+        comptime onFound: fn (@TypeOf(ctx), []const u8) anyerror!void,
+    ) !void {
+        if (misses.len == 0) return;
+
+        // Sort & deduplicate identical (reader, blk_idx) blocks so each missing block is read once!
+        if (misses.len > 1) {
+            const Cmp = struct {
+                fn less(_: void, a: IntBlockTarget, b: IntBlockTarget) bool {
+                    const pa = @intFromPtr(a.reader);
+                    const pb = @intFromPtr(b.reader);
+                    if (pa != pb) return pa < pb;
+                    return a.blk_idx < b.blk_idx;
+                }
+            };
+            std.sort.insertion(IntBlockTarget, misses, {}, Cmp.less);
+        }
+
+        var unique_items: [max_io_wave]IoWaveItem = undefined;
+        var group_end: [max_io_wave]u16 = undefined;
+        var ucount: usize = 0;
+        {
+            var i: usize = 0;
+            while (i < misses.len) {
+                const r = misses[i].reader;
+                const bi = misses[i].blk_idx;
+                var j = i + 1;
+                while (j < misses.len and misses[j].reader == r and misses[j].blk_idx == bi) : (j += 1) {}
+                unique_items[ucount] = .{ .reader = r, .blk_idx = bi };
+                group_end[ucount] = @intCast(j);
+                ucount += 1;
+                i = j;
+            }
+        }
+
+        var results: [max_io_wave]?cache_mod.PinnedBlock = undefined;
+        @memset(results[0..ucount], null);
+        defer for (results[0..ucount]) |*r| {
+            if (r.*) |*p| p.release();
+        };
+
+        if (ucount == 1) {
+            const it = unique_items[0];
+            results[0] = try it.reader.readDataBlockPinnedAfterMissWithSlot(
+                it.reader.point_index_cold[it.blk_idx].handle(),
+                self.block_cache,
+                &it.reader.point_index[it.blk_idx].cached_slot,
+            );
+        } else if (self.getOrInitBlockIoPool()) |pool| {
+            try pool.readWave(unique_items[0..ucount], results[0..ucount], self.block_cache);
+        } else {
+            for (unique_items[0..ucount], 0..) |it, idx| {
+                results[idx] = try it.reader.readDataBlockPinnedAfterMissWithSlot(
+                    it.reader.point_index_cold[it.blk_idx].handle(),
+                    self.block_cache,
+                    &it.reader.point_index[it.blk_idx].cached_slot,
+                );
+            }
+        }
+
+        var uk_buf: [20]u8 = undefined;
+        @memcpy(uk_buf[0..12], prefix12);
+        var g_start: usize = 0;
+        for (0..ucount) |u| {
+            const g_end: usize = group_end[u];
+            const pinned = results[u].?;
+            var cont_mask: [max_io_wave]u16 = undefined;
+            var cont_count: usize = 0;
+            var fb_mask: [max_io_wave]u16 = undefined;
+            var fb_count: usize = 0;
+
+            for (g_start..g_end) |mi| {
+                const t = misses[mi];
+                std.mem.writeInt(u64, uk_buf[12..20], t.key_u64, .big);
+                if (@import("block.zig").findPointInternalKeyWithHint(pinned.data, &uk_buf, snap, t.est_frac)) |fp| {
+                    switch (fp) {
+                        .found => |f| {
+                            if (!f.deleted) try onFound(ctx, f.value);
+                        },
+                        .passed => {},
+                        .not_found => {
+                            cont_mask[cont_count] = @intCast(mi);
+                            cont_count += 1;
+                        },
+                    }
+                } else |err| {
+                    if (err != error.KeyTooLongForFastPath) return err;
+                    fb_mask[fb_count] = @intCast(mi);
+                    fb_count += 1;
+                }
+            }
+            // Release pin immediately before any fallback / next-block reads!
+            results[u].?.release();
+            results[u] = null;
+
+            for (fb_mask[0..fb_count]) |mi| {
+                const t = misses[mi];
+                std.mem.writeInt(u64, uk_buf[12..20], t.key_u64, .big);
+                const fb = try t.reader.get(allocator, &uk_buf, snap, self.block_cache);
+                defer if (fb.value) |v| allocator.free(v);
+                if (fb.found and !fb.deleted) if (fb.value) |v| try onFound(ctx, v);
+            }
+            for (cont_mask[0..cont_count]) |mi| {
+                const t = misses[mi];
+                std.mem.writeInt(u64, uk_buf[12..20], t.key_u64, .big);
+                if (t.blk_idx + 1 < t.reader.point_index.len and std.mem.order(u8, t.reader.pointIndexKey(t.blk_idx), &uk_buf) != .gt) {
+                    try t.reader.visitBlockAt(allocator, t.blk_idx + 1, &uk_buf, snap, self.block_cache, reader_slot, ctx, onFound);
+                }
+            }
+            g_start = g_end;
+        }
+    }
+
+    fn flushDeferredVarMisses(
+        self: *LSMTree,
+        allocator: std.mem.Allocator,
+        sorted_keys: []const []const u8,
+        misses: []VarBlockTarget,
+        snap: u64,
+        reader_slot: ?usize,
+        ctx: anytype,
+        comptime onFound: fn (@TypeOf(ctx), []const u8) anyerror!void,
+    ) !void {
+        if (misses.len == 0) return;
+
+        if (misses.len > 1) {
+            const Cmp = struct {
+                fn less(_: void, a: VarBlockTarget, b: VarBlockTarget) bool {
+                    const pa = @intFromPtr(a.reader);
+                    const pb = @intFromPtr(b.reader);
+                    if (pa != pb) return pa < pb;
+                    return a.blk_idx < b.blk_idx;
+                }
+            };
+            std.sort.insertion(VarBlockTarget, misses, {}, Cmp.less);
+        }
+
+        var unique_items: [max_io_wave]IoWaveItem = undefined;
+        var group_end: [max_io_wave]u16 = undefined;
+        var ucount: usize = 0;
+        {
+            var i: usize = 0;
+            while (i < misses.len) {
+                const r = misses[i].reader;
+                const bi = misses[i].blk_idx;
+                var j = i + 1;
+                while (j < misses.len and misses[j].reader == r and misses[j].blk_idx == bi) : (j += 1) {}
+                unique_items[ucount] = .{ .reader = r, .blk_idx = bi };
+                group_end[ucount] = @intCast(j);
+                ucount += 1;
+                i = j;
+            }
+        }
+
+        var results: [max_io_wave]?cache_mod.PinnedBlock = undefined;
+        @memset(results[0..ucount], null);
+        defer for (results[0..ucount]) |*r| {
+            if (r.*) |*p| p.release();
+        };
+
+        if (ucount == 1) {
+            const it = unique_items[0];
+            results[0] = try it.reader.readDataBlockPinnedAfterMissWithSlot(
+                it.reader.point_index_cold[it.blk_idx].handle(),
+                self.block_cache,
+                &it.reader.point_index[it.blk_idx].cached_slot,
+            );
+        } else if (self.getOrInitBlockIoPool()) |pool| {
+            try pool.readWave(unique_items[0..ucount], results[0..ucount], self.block_cache);
+        } else {
+            for (unique_items[0..ucount], 0..) |it, idx| {
+                results[idx] = try it.reader.readDataBlockPinnedAfterMissWithSlot(
+                    it.reader.point_index_cold[it.blk_idx].handle(),
+                    self.block_cache,
+                    &it.reader.point_index[it.blk_idx].cached_slot,
+                );
+            }
+        }
+
+        var g_start: usize = 0;
+        for (0..ucount) |u| {
+            const g_end: usize = group_end[u];
+            const pinned = results[u].?;
+            var cont_mask: [max_io_wave]u16 = undefined;
+            var cont_count: usize = 0;
+            var fb_mask: [max_io_wave]u16 = undefined;
+            var fb_count: usize = 0;
+
+            for (g_start..g_end) |mi| {
+                const t = misses[mi];
+                const uk = sorted_keys[t.key_idx];
+                if (@import("block.zig").findPointInternalKeyWithHint(pinned.data, uk, snap, t.est_frac)) |fp| {
+                    switch (fp) {
+                        .found => |f| {
+                            if (!f.deleted) try onFound(ctx, f.value);
+                        },
+                        .passed => {},
+                        .not_found => {
+                            cont_mask[cont_count] = @intCast(mi);
+                            cont_count += 1;
+                        },
+                    }
+                } else |err| {
+                    if (err != error.KeyTooLongForFastPath) return err;
+                    fb_mask[fb_count] = @intCast(mi);
+                    fb_count += 1;
+                }
+            }
+            results[u].?.release();
+            results[u] = null;
+
+            for (fb_mask[0..fb_count]) |mi| {
+                const t = misses[mi];
+                const uk = sorted_keys[t.key_idx];
+                const fb = try t.reader.get(allocator, uk, snap, self.block_cache);
+                defer if (fb.value) |v| allocator.free(v);
+                if (fb.found and !fb.deleted) if (fb.value) |v| try onFound(ctx, v);
+            }
+            for (cont_mask[0..cont_count]) |mi| {
+                const t = misses[mi];
+                const uk = sorted_keys[t.key_idx];
+                if (t.blk_idx + 1 < t.reader.point_index.len and std.mem.order(u8, t.reader.pointIndexKey(t.blk_idx), uk) != .gt) {
+                    try t.reader.visitBlockAt(allocator, t.blk_idx + 1, uk, snap, self.block_cache, reader_slot, ctx, onFound);
+                }
+            }
+            g_start = g_end;
+        }
+    }
+
     fn deinitResources(self: *LSMTree) void {
+        if (self.block_io_pool.swap(null, .acq_rel)) |p| p.deinit();
         if (self.wal) |*w| {
             w.close();
             self.wal = null;
@@ -2425,12 +2891,7 @@ pub const LSMTree = struct {
                     guess: usize,
                     key_u64: u64,
                 };
-                const BlockTarget = struct {
-                    reader: *const sstable_mod.SSTableReader,
-                    blk_idx: usize,
-                    key_u64: u64,
-                    est_frac: u8,
-                };
+                const BlockTarget = IntBlockTarget;
                 const ResolvedSlot = union(enum) {
                     none,
                     zfb: struct {
@@ -2446,6 +2907,9 @@ pub const LSMTree = struct {
                 var mem_finger = memtable_mod.MemTable.ReadFinger.init(self.mem);
                 var imm_finger = if (self.imm) |im| memtable_mod.MemTable.ReadFinger.init(im) else memtable_mod.MemTable.ReadFinger.init(self.mem);
                 var allow_lockfree = (reader_slot != null);
+                var deferred_misses: [max_io_wave]BlockTarget = undefined;
+                var deferred_count: usize = 0;
+                const wave_limit: usize = @min(max_io_wave, @max(@as(usize, 16), self.opts.block_cache_size / (64 * 1024)));
                 var ki_base: usize = 0;
 
                 while (ki_base < sorted_enc_u64s.len) {
@@ -2868,38 +3332,17 @@ pub const LSMTree = struct {
                             }
                         }
 
-                        // Handle any cache misses or multi-block continuations outside lock-free & shard locks!
+                        // Defer cache misses for deduplicated parallel NVMe fan-out; handle continuations inline!
                         var uk_b2: [20]u8 = undefined;
                         @memcpy(uk_b2[0..12], &prefix12);
                         for (0..tcount) |j| {
                             const t = targets[j];
                             if (need_miss[j]) {
-                                std.mem.writeInt(u64, uk_b2[12..20], t.key_u64, .big);
-                                var pinned = try t.reader.readDataBlockPinnedAfterMissWithSlot(
-                                    t.reader.point_index_cold[t.blk_idx].handle(),
-                                    self.block_cache,
-                                    &t.reader.point_index[t.blk_idx].cached_slot,
-                                );
-                                var next_blk = false;
-                                if (@import("block.zig").findPointInternalKeyWithHint(pinned.data, &uk_b2, snap, t.est_frac)) |fp| {
-                                    switch (fp) {
-                                        .found => |f| {
-                                            if (!f.deleted) try onFound(ctx, f.value);
-                                        },
-                                        .passed => {},
-                                        .not_found => next_blk = true,
-                                    }
-                                } else |err| {
-                                    pinned.release();
-                                    if (err != error.KeyTooLongForFastPath) return err;
-                                    const fb = try t.reader.get(allocator, &uk_b2, snap, self.block_cache);
-                                    defer if (fb.value) |v| allocator.free(v);
-                                    if (fb.found and !fb.deleted) if (fb.value) |v| try onFound(ctx, v);
-                                    continue;
-                                }
-                                pinned.release();
-                                if (next_blk and t.blk_idx + 1 < t.reader.point_index.len and std.mem.order(u8, t.reader.pointIndexKey(t.blk_idx), &uk_b2) != .gt) {
-                                    try t.reader.visitBlockAt(allocator, t.blk_idx + 1, &uk_b2, snap, self.block_cache, reader_slot, ctx, onFound);
+                                deferred_misses[deferred_count] = t;
+                                deferred_count += 1;
+                                if (deferred_count >= wave_limit) {
+                                    try self.flushDeferredIntMisses(allocator, &prefix12, deferred_misses[0..deferred_count], snap, reader_slot, ctx, onFound);
+                                    deferred_count = 0;
                                 }
                             } else if (need_next_blk[j]) {
                                 std.mem.writeInt(u64, uk_b2[12..20], t.key_u64, .big);
@@ -2924,6 +3367,9 @@ pub const LSMTree = struct {
                     }
 
                     ki_base += kchunk;
+                }
+                if (deferred_count > 0) {
+                    try self.flushDeferredIntMisses(allocator, &prefix12, deferred_misses[0..deferred_count], snap, reader_slot, ctx, onFound);
                 }
                 return;
             }
@@ -3016,17 +3462,15 @@ pub const LSMTree = struct {
                     guess: usize,
                     key_idx: usize,
                 };
-                const BlockTarget = struct {
-                    reader: *const sstable_mod.SSTableReader,
-                    blk_idx: usize,
-                    key_idx: usize,
-                    est_frac: u8,
-                };
+                const BlockTarget = VarBlockTarget;
 
                 var cursors: [options_mod.max_levels]usize = @splat(0);
                 var mem_finger = memtable_mod.MemTable.ReadFinger.init(self.mem);
                 var imm_finger = if (self.imm) |im| memtable_mod.MemTable.ReadFinger.init(im) else memtable_mod.MemTable.ReadFinger.init(self.mem);
                 var allow_lockfree = (reader_slot != null);
+                var deferred_misses: [max_io_wave]BlockTarget = undefined;
+                var deferred_count: usize = 0;
+                const wave_limit: usize = @min(max_io_wave, @max(@as(usize, 16), self.opts.block_cache_size / (64 * 1024)));
                 var ki_base: usize = 0;
 
                 while (ki_base < sorted_keys.len) {
@@ -3270,35 +3714,15 @@ pub const LSMTree = struct {
 
                         for (0..tcount) |j| {
                             const t = targets[j];
-                            const uk = sorted_keys[t.key_idx];
                             if (need_miss[j]) {
-                                var pinned = try t.reader.readDataBlockPinnedAfterMissWithSlot(
-                                    t.reader.point_index_cold[t.blk_idx].handle(),
-                                    self.block_cache,
-                                    &t.reader.point_index[t.blk_idx].cached_slot,
-                                );
-                                var next_blk = false;
-                                if (@import("block.zig").findPointInternalKeyWithHint(pinned.data, uk, snap, t.est_frac)) |fp| {
-                                    switch (fp) {
-                                        .found => |f| {
-                                            if (!f.deleted) try onFound(ctx, f.value);
-                                        },
-                                        .passed => {},
-                                        .not_found => next_blk = true,
-                                    }
-                                } else |err| {
-                                    pinned.release();
-                                    if (err != error.KeyTooLongForFastPath) return err;
-                                    const fb = try t.reader.get(allocator, uk, snap, self.block_cache);
-                                    defer if (fb.value) |v| allocator.free(v);
-                                    if (fb.found and !fb.deleted) if (fb.value) |v| try onFound(ctx, v);
-                                    continue;
-                                }
-                                pinned.release();
-                                if (next_blk and t.blk_idx + 1 < t.reader.point_index.len and std.mem.order(u8, t.reader.pointIndexKey(t.blk_idx), uk) != .gt) {
-                                    try t.reader.visitBlockAt(allocator, t.blk_idx + 1, uk, snap, self.block_cache, reader_slot, ctx, onFound);
+                                deferred_misses[deferred_count] = t;
+                                deferred_count += 1;
+                                if (deferred_count >= wave_limit) {
+                                    try self.flushDeferredVarMisses(allocator, sorted_keys, deferred_misses[0..deferred_count], snap, reader_slot, ctx, onFound);
+                                    deferred_count = 0;
                                 }
                             } else if (need_next_blk[j]) {
+                                const uk = sorted_keys[t.key_idx];
                                 if (t.blk_idx + 1 < t.reader.point_index.len and std.mem.order(u8, t.reader.pointIndexKey(t.blk_idx), uk) != .gt) {
                                     try t.reader.visitBlockAt(allocator, t.blk_idx + 1, uk, snap, self.block_cache, reader_slot, ctx, onFound);
                                 }
@@ -3314,6 +3738,9 @@ pub const LSMTree = struct {
                         }
                     }
                     ki_base += kchunk;
+                }
+                if (deferred_count > 0) {
+                    try self.flushDeferredVarMisses(allocator, sorted_keys, deferred_misses[0..deferred_count], snap, reader_slot, ctx, onFound);
                 }
                 return;
             }
