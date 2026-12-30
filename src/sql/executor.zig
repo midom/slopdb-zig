@@ -4469,10 +4469,10 @@ pub const Executor = struct {
         return null;
     }
 
-    /// Lazy O(offset + limit) streaming scan for `SELECT ... FROM tbl ORDER BY pk [ASC] LIMIT k`
-    /// using LSMTree.newStreamingIterator without scanning the rest of the table or sorting!
+    /// Lazy O(offset + limit) streaming scan for `SELECT ... FROM tbl [WHERE pk (>|>=|<|<=) const [AND ...]] ORDER BY pk [ASC] LIMIT k [OFFSET o]`
+    /// using LSMTree.visitRangeLimitWithSlot without scanning the rest of the table or sorting!
     fn tryStreamingPkOrderLimit(self: *Executor, sel: *const ast.SelectStmt) !?ExecResult {
-        if (sel.where != null or sel.distinct or sel.group_by.len > 0 or sel.having != null or sel.calc_found_rows) return null;
+        if (sel.distinct or sel.group_by.len > 0 or sel.having != null or sel.calc_found_rows) return null;
         if (sel.locking.mode != .none or sel.limit == null or sel.order_by.len != 1) return null;
         if (sel.order_by[0].desc or selectHasAggregates(sel) or selectHasWindows(sel)) return null;
         if (self.overlay.latest.count() > 0) return null;
@@ -4495,6 +4495,39 @@ pub const Executor = struct {
         const alias = t.alias orelse t.name;
         const pk_name = tbl.pk_columns.items[0];
         if (!matchesColRef(sel.order_by[0].expr, pk_name, alias, tbl.name)) return null;
+        const pk_idx = tbl.findColumnIndex(pk_name) orelse return null;
+        const pk_spec = tbl.columns.items[pk_idx].type_spec;
+        const pk_coll = tbl.columns.items[pk_idx].effectiveCollation(tbl.default_collation, self.catalog.collation);
+
+        const pfx = tbl.rowPrefix();
+        const end_pfx = tbl.rowRangeEnd();
+        var lower_owned: ?[]u8 = null;
+        defer if (lower_owned) |l| self.allocator.free(l);
+        var upper_owned: ?[]u8 = null;
+        defer if (upper_owned) |u| self.allocator.free(u);
+
+        if (sel.where) |wh| {
+            if (!isRangeSafeColType(pk_spec.col_type) or pk_spec.logical_type == .boolean) return null;
+            var conjuncts: std.ArrayList(*const ast.Expr) = .empty;
+            defer conjuncts.deinit(self.allocator);
+            try collectAndConjuncts(self.allocator, wh, &conjuncts);
+            for (conjuncts.items) |c| {
+                // Only accept simple binary pk range comparisons; any other predicate falls back to full executor
+                if (c.* != .binary) return null;
+                const op = c.binary.op;
+                if (op != .gt and op != .gte and op != .lt and op != .lte) return null;
+                const matches_l = matchesColRef(c.binary.left, pk_name, alias, tbl.name);
+                const matches_r = matchesColRef(c.binary.right, pk_name, alias, tbl.name);
+                if (!matches_l and !matches_r) return null;
+                const val_e = if (matches_l) c.binary.right else c.binary.left;
+                if (exprHasColumnRef(val_e)) return null;
+                var raw_v = self.evalExprSimple(val_e, &.{}) catch return null;
+                defer raw_v.deinit(self.allocator);
+                if (raw_v.isNull()) return null;
+                try self.extractColRangeBounds(c, pk_name, alias, tbl.name, pk_spec, pk_coll, &pfx, true, &lower_owned, &upper_owned);
+            }
+            if (lower_owned == null and upper_owned == null) return null;
+        }
 
         // Evaluate LIMIT and OFFSET
         var lv = self.evalExprSimple(sel.limit.?, &.{}) catch return null;
@@ -4511,10 +4544,8 @@ pub const Executor = struct {
             off = @intCast(oi);
         }
 
-        const pfx = tbl.rowPrefix();
-        const end_pfx = tbl.rowRangeEnd();
-        var sit = try self.lsm.newStreamingIterator(self.allocator, self.snapshot, &pfx, &end_pfx);
-        defer sit.deinit();
+        const lo: []const u8 = lower_owned orelse &pfx;
+        const hi: []const u8 = upper_owned orelse &end_pfx;
 
         var rel = JoinedRel.init(self.allocator);
         defer rel.deinit();
@@ -4525,16 +4556,43 @@ pub const Executor = struct {
             try rel.col_colls.append(self.allocator, c.effectiveCollation(tbl.default_collation, self.catalog.collation));
         }
 
-        var skipped: usize = 0;
-        while (sit.isValid() and rel.rows.items.len < lim) : (try sit.advance()) {
-            if (skipped < off) {
-                skipped += 1;
-                continue;
-            }
-            const row = try value_mod.decodeRow(self.allocator, sit.value(), tbl.columns.items.len);
-            try rel.rows.append(self.allocator, row);
+        if (lim > 0 and std.mem.order(u8, lo, hi) == .lt) {
+            const total_need = std.math.add(usize, off, lim) catch return null;
+            const CollectCtx = struct {
+                allocator: std.mem.Allocator,
+                ncols: usize,
+                off: usize,
+                skipped: usize = 0,
+                rel: *JoinedRel,
+
+                fn onFound(c: *@This(), _: []const u8, val_bytes: []const u8) !void {
+                    if (c.skipped < c.off) {
+                        c.skipped += 1;
+                        return;
+                    }
+                    const row = try value_mod.decodeRow(c.allocator, val_bytes, c.ncols);
+                    try c.rel.rows.append(c.allocator, row);
+                }
+            };
+            var cctx = CollectCtx{
+                .allocator = self.allocator,
+                .ncols = tbl.columns.items.len,
+                .off = off,
+                .rel = &rel,
+            };
+            _ = try self.lsm.visitRangeLimitWithSlot(
+                self.allocator,
+                lo,
+                true,
+                hi,
+                false,
+                total_need,
+                self.snapshot,
+                null,
+                &cctx,
+                CollectCtx.onFound,
+            );
         }
-        if (rel.rows.items.len == 0) return null;
 
         var res = ExecResult.init(self.allocator);
         errdefer res.deinit();

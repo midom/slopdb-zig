@@ -166,17 +166,13 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !ManifestData {
     return res;
 }
 
-pub fn writeAtomic(
-    allocator: std.mem.Allocator,
+pub fn writeEncodedAtomic(
     io: Io,
     dir: Io.Dir,
-    levels: *const [options_mod.max_levels]std.ArrayList(FileMeta),
+    encoded: []const u8,
     tmp_id: u64,
     sync_fs: bool,
 ) !void {
-    const encoded = try encode(allocator, levels);
-    defer allocator.free(encoded);
-
     var tmp_buf: [64]u8 = undefined;
     const tmp_name = try std.fmt.bufPrint(&tmp_buf, "MANIFEST-{d}.tmp", .{tmp_id});
     {
@@ -189,6 +185,19 @@ pub fn writeAtomic(
     if (sync_fs) {
         _ = std.c.fsync(dir.handle);
     }
+}
+
+pub fn writeAtomic(
+    allocator: std.mem.Allocator,
+    io: Io,
+    dir: Io.Dir,
+    levels: *const [options_mod.max_levels]std.ArrayList(FileMeta),
+    tmp_id: u64,
+    sync_fs: bool,
+) !void {
+    const encoded = try encode(allocator, levels);
+    defer allocator.free(encoded);
+    try writeEncodedAtomic(io, dir, encoded, tmp_id, sync_fs);
 }
 
 pub fn readFile(allocator: std.mem.Allocator, io: Io, dir: Io.Dir) !?ManifestData {

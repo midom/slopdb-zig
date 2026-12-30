@@ -169,9 +169,53 @@ pub const DeletePkPlan = struct {
     }
 };
 
+pub const RangeBoundSource = union(enum) {
+    none,
+    param: usize,
+    constant: Value,
+
+    pub fn deinit(self: *RangeBoundSource, allocator: std.mem.Allocator) void {
+        if (self.* == .constant) self.constant.deinit(allocator);
+    }
+};
+
+pub const RangeLimitSource = union(enum) {
+    constant: usize,
+    param: usize,
+};
+
+pub const RangeLimitSelectPlan = struct {
+    table_name: []u8,
+    row_prefix: [11]u8,
+    row_range_end: [11]u8,
+    num_table_cols: usize,
+    pk_col_idx: usize,
+    pk_type_spec: value_mod.TypeSpec,
+    pk_collation: collation_mod.Collation,
+    lower_source: RangeBoundSource = .none,
+    lower_inclusive: bool = true,
+    upper_source: RangeBoundSource = .none,
+    upper_inclusive: bool = false,
+    limit_source: RangeLimitSource,
+    proj_slots: []usize,
+    proj_names: [][]u8,
+    proj_specs: []value_mod.TypeSpec,
+
+    pub fn deinit(self: *RangeLimitSelectPlan, allocator: std.mem.Allocator) void {
+        allocator.free(self.table_name);
+        self.lower_source.deinit(allocator);
+        self.upper_source.deinit(allocator);
+        allocator.free(self.proj_slots);
+        for (self.proj_names) |n| allocator.free(n);
+        allocator.free(self.proj_names);
+        allocator.free(self.proj_specs);
+    }
+};
+
 pub const CompiledPlan = union(enum) {
     point_select: PointSelectPlan,
     point_in_select: PointInSelectPlan,
+    range_limit_select: RangeLimitSelectPlan,
     insert_plan: InsertPlan,
     update_pk: UpdatePkPlan,
     delete_pk: DeletePkPlan,
@@ -181,6 +225,7 @@ pub const CompiledPlan = union(enum) {
         switch (self.*) {
             .point_select => |*ps| ps.deinit(allocator),
             .point_in_select => |*pis| pis.deinit(allocator),
+            .range_limit_select => |*rls| rls.deinit(allocator),
             .insert_plan => |*ip| ip.deinit(allocator),
             .update_pk => |*up| up.deinit(allocator),
             .delete_pk => |*dp| dp.deinit(allocator),
@@ -209,7 +254,10 @@ pub fn compilePlan(
     const q = parsed.stmt.query;
     if (q.ctes.len > 0 or q.body != .select) return .none;
     const sel = q.body.select;
-    if (sel.distinct or sel.group_by.len > 0 or sel.having != null or sel.order_by.len > 0 or sel.limit != null or sel.offset != null or sel.locking.mode != .none) return .none;
+    if (sel.distinct or sel.group_by.len > 0 or sel.having != null or sel.offset != null or sel.locking.mode != .none) return .none;
+    if (sel.order_by.len > 0 or sel.limit != null) {
+        return compileRangeLimitSelectPlan(allocator, &sel, catalog, current_schema);
+    }
     const fr = sel.from orelse return .none;
     if (fr.* != .table) return .none;
     const wh = sel.where orelse return .none;
@@ -307,6 +355,202 @@ pub fn compilePlan(
         .pk_type_spec = tbl.columns.items[pk_idx].type_spec,
         .pk_collation = tbl.columns.items[pk_idx].effectiveCollation(tbl.default_collation, catalog.collation),
         .param_idx = param_idx_opt.?,
+        .proj_slots = try slots.toOwnedSlice(allocator),
+        .proj_names = try names.toOwnedSlice(allocator),
+        .proj_specs = try specs.toOwnedSlice(allocator),
+    } };
+}
+
+fn isRangeSafePkType(ct: value_mod.ColumnType) bool {
+    return switch (ct) {
+        .integer, .unsigned, .real, .text, .blob, .decimal => true,
+        else => false,
+    };
+}
+
+fn parseRangeBoundExpr(allocator: std.mem.Allocator, e: *const ast.Expr) !?RangeBoundSource {
+    return switch (e.*) {
+        .param => |p| if (p.index > 0) .{ .param = p.index - 1 } else null,
+        .int_lit => |v| .{ .constant = .{ .integer = v } },
+        .string_lit => |s| .{ .constant = .{ .text = try allocator.dupe(u8, s) } },
+        .unary => |u| if (u.op == .neg and u.operand.* == .int_lit)
+            .{ .constant = .{ .integer = -%u.operand.int_lit } }
+        else
+            null,
+        else => null,
+    };
+}
+
+fn extractRangeBoundPred(
+    allocator: std.mem.Allocator,
+    pred: *const ast.Expr,
+    pk_name: []const u8,
+    lower_src: *RangeBoundSource,
+    lower_incl: *bool,
+    upper_src: *RangeBoundSource,
+    upper_incl: *bool,
+) !bool {
+    if (pred.* != .binary) return false;
+    var op = pred.binary.op;
+    if (op != .gt and op != .gte and op != .lt and op != .lte) return false;
+
+    var val_expr: ?*const ast.Expr = null;
+    if (pred.binary.left.* == .column_ref and std.ascii.eqlIgnoreCase(pred.binary.left.column_ref.column, pk_name)) {
+        val_expr = pred.binary.right;
+    } else if (pred.binary.right.* == .column_ref and std.ascii.eqlIgnoreCase(pred.binary.right.column_ref.column, pk_name)) {
+        val_expr = pred.binary.left;
+        op = switch (op) {
+            .gt => .lt,
+            .gte => .lte,
+            .lt => .gt,
+            .lte => .gte,
+            else => unreachable,
+        };
+    }
+    const ve = val_expr orelse return false;
+    const src = (try parseRangeBoundExpr(allocator, ve)) orelse return false;
+    switch (op) {
+        .gt, .gte => {
+            if (lower_src.* != .none) {
+                var tmp = src;
+                tmp.deinit(allocator);
+                return false;
+            }
+            lower_src.* = src;
+            lower_incl.* = (op == .gte);
+            return true;
+        },
+        .lt, .lte => {
+            if (upper_src.* != .none) {
+                var tmp = src;
+                tmp.deinit(allocator);
+                return false;
+            }
+            upper_src.* = src;
+            upper_incl.* = (op == .lte);
+            return true;
+        },
+        else => unreachable,
+    }
+}
+
+fn compileRangeLimitSelectPlan(
+    allocator: std.mem.Allocator,
+    sel: *const ast.SelectStmt,
+    catalog: *const Catalog,
+    current_schema: []const u8,
+) !CompiledPlan {
+    if (sel.order_by.len != 1 or sel.order_by[0].desc or sel.limit == null) return .none;
+    const fr = sel.from orelse return .none;
+    if (fr.* != .table) return .none;
+
+    const canon = try Catalog.canonicalName(allocator, fr.table.schema, fr.table.name, current_schema);
+    defer allocator.free(canon);
+    const tbl = catalog.getTable(canon) orelse return .none;
+    if (tbl.pk_columns.items.len != 1) return .none;
+
+    const pk_name = tbl.pk_columns.items[0];
+    const pk_idx = tbl.findColumnIndex(pk_name) orelse return .none;
+    const pk_spec = tbl.columns.items[pk_idx].type_spec;
+    if (!isRangeSafePkType(pk_spec.col_type) or pk_spec.logical_type == .boolean) return .none;
+
+    if (sel.order_by[0].expr.* != .column_ref or !std.ascii.eqlIgnoreCase(sel.order_by[0].expr.column_ref.column, pk_name)) {
+        return .none;
+    }
+
+    const lim_expr = sel.limit.?;
+    const lim_src: RangeLimitSource = switch (lim_expr.*) {
+        .int_lit => |v| if (v >= 0) .{ .constant = @intCast(v) } else return .none,
+        .param => |p| if (p.index > 0) .{ .param = p.index - 1 } else return .none,
+        else => return .none,
+    };
+
+    var lower_src: RangeBoundSource = .none;
+    errdefer lower_src.deinit(allocator);
+    var lower_incl: bool = true;
+    var upper_src: RangeBoundSource = .none;
+    errdefer upper_src.deinit(allocator);
+    var upper_incl: bool = false;
+
+    if (sel.where) |wh| {
+        if (wh.* == .binary and wh.binary.op == .and_op) {
+            if (!try extractRangeBoundPred(allocator, wh.binary.left, pk_name, &lower_src, &lower_incl, &upper_src, &upper_incl)) {
+                lower_src.deinit(allocator);
+                upper_src.deinit(allocator);
+                return .none;
+            }
+            if (!try extractRangeBoundPred(allocator, wh.binary.right, pk_name, &lower_src, &lower_incl, &upper_src, &upper_incl)) {
+                lower_src.deinit(allocator);
+                upper_src.deinit(allocator);
+                return .none;
+            }
+        } else {
+            if (!try extractRangeBoundPred(allocator, wh, pk_name, &lower_src, &lower_incl, &upper_src, &upper_incl)) {
+                lower_src.deinit(allocator);
+                upper_src.deinit(allocator);
+                return .none;
+            }
+        }
+    }
+
+    var slots: std.ArrayList(usize) = .empty;
+    errdefer slots.deinit(allocator);
+    var names: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    var specs: std.ArrayList(value_mod.TypeSpec) = .empty;
+    errdefer specs.deinit(allocator);
+
+    for (sel.columns) |item| {
+        switch (item) {
+            .star, .qualified_star => {
+                for (tbl.columns.items, 0..) |c, ci| {
+                    try slots.append(allocator, ci);
+                    try names.append(allocator, try allocator.dupe(u8, c.name));
+                    try specs.append(allocator, c.type_spec);
+                }
+            },
+            .expr => |ex| {
+                if (ex.expr.* != .column_ref) {
+                    lower_src.deinit(allocator);
+                    upper_src.deinit(allocator);
+                    slots.deinit(allocator);
+                    for (names.items) |n| allocator.free(n);
+                    names.deinit(allocator);
+                    specs.deinit(allocator);
+                    return .none;
+                }
+                const ci = tbl.findColumnIndex(ex.expr.column_ref.column) orelse {
+                    lower_src.deinit(allocator);
+                    upper_src.deinit(allocator);
+                    slots.deinit(allocator);
+                    for (names.items) |n| allocator.free(n);
+                    names.deinit(allocator);
+                    specs.deinit(allocator);
+                    return .none;
+                };
+                try slots.append(allocator, ci);
+                try names.append(allocator, try allocator.dupe(u8, ex.alias orelse tbl.columns.items[ci].name));
+                try specs.append(allocator, tbl.columns.items[ci].type_spec);
+            },
+        }
+    }
+
+    return .{ .range_limit_select = .{
+        .table_name = try allocator.dupe(u8, canon),
+        .row_prefix = tbl.rowPrefix(),
+        .row_range_end = tbl.rowRangeEnd(),
+        .num_table_cols = tbl.columns.items.len,
+        .pk_col_idx = pk_idx,
+        .pk_type_spec = pk_spec,
+        .pk_collation = tbl.columns.items[pk_idx].effectiveCollation(tbl.default_collation, catalog.collation),
+        .lower_source = lower_src,
+        .lower_inclusive = lower_incl,
+        .upper_source = upper_src,
+        .upper_inclusive = upper_incl,
+        .limit_source = lim_src,
         .proj_slots = try slots.toOwnedSlice(allocator),
         .proj_names = try names.toOwnedSlice(allocator),
         .proj_specs = try specs.toOwnedSlice(allocator),
@@ -576,9 +820,210 @@ fn encodeSinglePkKeyStack(
         std.mem.writeInt(u64, stack_buf[12..20], enc_u, .big);
         return stack_buf[0..20];
     }
+    if (coerced == .text and (pk_collation == .binary or pk_collation == .utf8mb4_bin)) {
+        var s = coerced.text;
+        if (pk_collation == .utf8mb4_bin) {
+            while (s.len > 0 and s[s.len - 1] == ' ') s = s[0 .. s.len - 1];
+        }
+        if (14 + s.len <= stack_buf.len and std.mem.indexOfScalar(u8, s, 0x00) == null) {
+            @memcpy(stack_buf[0..11], row_prefix);
+            stack_buf[11] = 0x03;
+            @memcpy(stack_buf[12 .. 12 + s.len], s);
+            stack_buf[12 + s.len] = 0x00;
+            stack_buf[13 + s.len] = 0x00;
+            return stack_buf[0 .. 14 + s.len];
+        }
+    } else if (coerced == .blob) {
+        const b = coerced.blob;
+        if (14 + b.len <= stack_buf.len and std.mem.indexOfScalar(u8, b, 0x00) == null) {
+            @memcpy(stack_buf[0..11], row_prefix);
+            stack_buf[11] = 0x04;
+            @memcpy(stack_buf[12 .. 12 + b.len], b);
+            stack_buf[12 + b.len] = 0x00;
+            stack_buf[13 + b.len] = 0x00;
+            return stack_buf[0 .. 14 + b.len];
+        }
+    }
     try heap_buf.appendSlice(allocator, row_prefix);
     try value_mod.appendClusteredValue(heap_buf, allocator, coerced, pk_collation);
     return heap_buf.items;
+}
+
+const VarSortItem = struct {
+    head: u64,
+    off: u32,
+    len: u32,
+};
+
+inline fn hasZeroByteFast(s: []const u8) bool {
+    var i: usize = 0;
+    while (i + 8 <= s.len) : (i += 8) {
+        const w = std.mem.readInt(u64, s[i..][0..8], .little);
+        if (((w -% 0x0101_0101_0101_0101) & ~w & 0x8080_8080_8080_8080) != 0) return true;
+    }
+    while (i < s.len) : (i += 1) {
+        if (s[i] == 0) return true;
+    }
+    return false;
+}
+
+inline fn packVarKeyHead(ks: []const u8) u64 {
+    if (ks.len <= 12) return 0;
+    const sfx = ks[12..];
+    if (sfx.len >= 8) return std.mem.readInt(u64, sfx[0..8], .big);
+    var acc: u64 = 0;
+    for (sfx, 0..) |b, i| acc |= @as(u64, b) << @intCast(56 - 8 * i);
+    return acc;
+}
+
+inline fn varItemLt(arena: []const u8, a: VarSortItem, b: VarSortItem) bool {
+    if (a.head != b.head) return a.head < b.head;
+    if (a.len <= 20 and b.len <= 20) return a.len < b.len;
+    const sa = arena[a.off .. a.off + a.len];
+    const sb = arena[b.off .. b.off + b.len];
+    const start = @min(@as(usize, 20), @min(sa.len, sb.len));
+    return std.mem.order(u8, sa[start..], sb[start..]) == .lt;
+}
+
+inline fn insertionSortVarItems(arena: []const u8, slice: []VarSortItem) void {
+    var i: usize = 1;
+    while (i < slice.len) : (i += 1) {
+        const key = slice[i];
+        var j: usize = i;
+        while (j > 0 and varItemLt(arena, key, slice[j - 1])) : (j -= 1) {
+            slice[j] = slice[j - 1];
+        }
+        slice[j] = key;
+    }
+}
+
+/// Zero-copy ping-pong MSD radix sort with dynamic `[min_b..max_b]` bucket bounds and zero `_platform_memset`:
+/// - Reuses a single caller-owned `counts: *[256]u16` (cleared only over `min_b..max_b` before recursing!)
+/// - Tracks `min_b..max_b` so ASCII/decimal/hex/UTF-8 keys only touch active byte ranges (10..55 buckets vs 256!)
+/// - Alternates `src <-> dst` without `@memcpy` back-copies (0 `@memcpy` for 2-pass 1,000-key batches!)
+fn msdRadixSortPingPong(arena: []const u8, src: []VarSortItem, dst: []VarSortItem, shift: u6, out_in_src: bool, counts: *[256]u32) void {
+    var cur_shift: u6 = shift;
+    while (true) {
+        if (src.len <= 24) {
+            if (out_in_src) {
+                insertionSortVarItems(arena, src);
+            } else {
+                for (src, 0..) |it, idx| dst[idx] = it;
+                insertionSortVarItems(arena, dst[0..src.len]);
+            }
+            return;
+        }
+        var min_b: usize = 255;
+        var max_b: usize = 0;
+        for (src) |it| {
+            const b: usize = @intCast((it.head >> cur_shift) & 0xFF);
+            counts[b] += 1;
+            if (b < min_b) min_b = b;
+            if (b > max_b) max_b = b;
+        }
+
+        if (min_b == max_b) {
+            counts[min_b] = 0;
+            if (cur_shift == 0) {
+                const target = if (out_in_src) src else blk: {
+                    @memcpy(dst[0..src.len], src);
+                    break :blk dst[0..src.len];
+                };
+                const Cmp = struct {
+                    arena_bytes: []const u8,
+                    fn lt(ctx: @This(), a: VarSortItem, b: VarSortItem) bool {
+                        return varItemLt(ctx.arena_bytes, a, b);
+                    }
+                };
+                std.sort.pdq(VarSortItem, target, Cmp{ .arena_bytes = arena }, Cmp.lt);
+                return;
+            }
+            cur_shift -= 8;
+            continue;
+        }
+
+        var offsets: [256]u32 = undefined;
+        var ends: [256]u32 = undefined;
+        var sum: u32 = 0;
+        for (min_b .. max_b + 1) |b| {
+            offsets[b] = sum;
+            sum += counts[b];
+            counts[b] = 0;
+            ends[b] = sum;
+        }
+        for (src) |it| {
+            const b: usize = @intCast((it.head >> cur_shift) & 0xFF);
+            const pos = offsets[b];
+            dst[pos] = it;
+            offsets[b] = pos + 1;
+        }
+
+        var start: usize = 0;
+        for (min_b .. max_b + 1) |b| {
+            const end: usize = ends[b];
+            const cnt = end - start;
+            if (cnt == 1) {
+                if (out_in_src) src[start] = dst[start];
+            } else if (cnt > 1) {
+                if (cnt <= 24) {
+                    if (out_in_src) {
+                        for (start..end) |k| src[k] = dst[k];
+                        insertionSortVarItems(arena, src[start..end]);
+                    } else {
+                        insertionSortVarItems(arena, dst[start..end]);
+                    }
+                } else if (cur_shift == 0) {
+                    const target = if (out_in_src) blk: {
+                        @memcpy(src[start..end], dst[start..end]);
+                        break :blk src[start..end];
+                    } else dst[start..end];
+                    const Cmp = struct {
+                        arena_bytes: []const u8,
+                        fn lt(ctx: @This(), lhs: VarSortItem, rhs: VarSortItem) bool {
+                            return varItemLt(ctx.arena_bytes, lhs, rhs);
+                        }
+                    };
+                    std.sort.pdq(VarSortItem, target, Cmp{ .arena_bytes = arena }, Cmp.lt);
+                } else {
+                    msdRadixSortPingPong(arena, dst[start..end], src[start..end], cur_shift - 8, !out_in_src, counts);
+                }
+            }
+            start = end;
+        }
+        return;
+    }
+}
+
+fn sortAndDedupVarItems(arena: []const u8, items: []VarSortItem, scratch: []VarSortItem, out_slices: [][]const u8, same_tag: bool) usize {
+    if (items.len == 0) return 0;
+    if (!same_tag) {
+        const FullCmp = struct {
+            arena_bytes: []const u8,
+            fn lt(ctx: @This(), a: VarSortItem, b: VarSortItem) bool {
+                const sa = ctx.arena_bytes[a.off .. a.off + a.len];
+                const sb = ctx.arena_bytes[b.off .. b.off + b.len];
+                return std.mem.order(u8, sa, sb) == .lt;
+            }
+        };
+        std.sort.pdq(VarSortItem, items, FullCmp{ .arena_bytes = arena }, FullCmp.lt);
+    } else if (items.len > 24 and scratch.len >= items.len) {
+        var counts_buf: [256]u32 = @splat(0);
+        msdRadixSortPingPong(arena, items, scratch[0..items.len], 56, true, &counts_buf);
+    } else if (items.len > 1) {
+        insertionSortVarItems(arena, items);
+    }
+    var ucount: usize = 1;
+    var prev_it = items[0];
+    out_slices[0] = arena[prev_it.off .. prev_it.off + prev_it.len];
+    for (items[1..]) |it| {
+        const cur = arena[it.off .. it.off + it.len];
+        if (it.head != prev_it.head or it.len != prev_it.len or !@import("../storage/block.zig").fastEql(cur.ptr, out_slices[ucount - 1].ptr, cur.len)) {
+            out_slices[ucount] = cur;
+            prev_it = it;
+            ucount += 1;
+        }
+    }
+    return ucount;
 }
 
 fn buildInsertKeyAndRow(
@@ -962,17 +1407,7 @@ fn encodePointKeyStack(
     stack_buf: *[128]u8,
     heap_buf: *std.ArrayList(u8),
 ) ![]const u8 {
-    // Fast zero-alloc stack path for integer PKs (11-byte prefix + 1-byte tag 0x01 + 8-byte big-endian)
-    if (coerced == .integer) {
-        @memcpy(stack_buf[0..11], &plan.row_prefix);
-        stack_buf[11] = 0x01; // integer tag (matches value.appendClusteredValue)
-        const enc_u: u64 = @as(u64, @bitCast(coerced.integer)) ^ (@as(u64, 1) << 63);
-        std.mem.writeInt(u64, stack_buf[12..20], enc_u, .big);
-        return stack_buf[0..20];
-    }
-    try heap_buf.appendSlice(allocator, &plan.row_prefix);
-    try value_mod.appendClusteredValue(heap_buf, allocator, coerced, plan.pk_collation);
-    return heap_buf.items;
+    return encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, coerced, stack_buf, heap_buf);
 }
 
 /// Adaptive 8-bit LSD radix sort for `u64` keys (skips any byte where all keys match;
@@ -1035,6 +1470,36 @@ pub fn execPointInSelectInto(
     reader_slot: ?usize,
     out_rows: [][]Value,
 ) !usize {
+    return execPointInSelectIntoImpl(allocator, null, plan, overlay, lsm, snap, params, dialect, reader_slot, out_rows);
+}
+
+pub fn execPointInSelectIntoArena(
+    allocator: std.mem.Allocator,
+    row_arena: *value_mod.FlatRowArena,
+    plan: *const PointInSelectPlan,
+    overlay: *const TxOverlay,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    return execPointInSelectIntoImpl(allocator, row_arena, plan, overlay, lsm, snap, params, dialect, reader_slot, out_rows);
+}
+
+fn execPointInSelectIntoImpl(
+    allocator: std.mem.Allocator,
+    row_arena: ?*value_mod.FlatRowArena,
+    plan: *const PointInSelectPlan,
+    overlay: *const TxOverlay,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
     if (plan.pk_type_spec.col_type == .integer and plan.pk_type_spec.logical_type != .boolean and overlay.writes.items.len == 0) {
         const nkeys = plan.param_indices.len;
         var stack_enc_u64: [1024]u64 = undefined;
@@ -1088,6 +1553,7 @@ pub fn execPointInSelectInto(
         const fast_2int = (plan.num_table_cols == 2 and plan.proj_slots.len == 2 and plan.proj_slots[0] == 0 and plan.proj_slots[1] == 1);
         const DecodeCtx = struct {
             allocator: std.mem.Allocator,
+            arena_ptr: ?*value_mod.FlatRowArena,
             num_table_cols: usize,
             proj_slots: []const usize,
             out_rows: [][]Value,
@@ -1098,20 +1564,25 @@ pub fn execPointInSelectInto(
                 if (c.written >= c.out_rows.len) return error.BufferTooSmall;
                 const dst = c.out_rows[c.written];
                 if (c.fast_2int and val_bytes.len == 18 and val_bytes[0] == 1 and val_bytes[9] == 1 and
-                    dst[0] != .text and dst[0] != .blob and dst[1] != .text and dst[1] != .blob)
+                    (c.arena_ptr != null or (dst[0] != .text and dst[0] != .blob and dst[1] != .text and dst[1] != .blob)))
                 {
                     dst[0] = .{ .integer = std.mem.readInt(i64, val_bytes[1..9], .little) };
                     dst[1] = .{ .integer = std.mem.readInt(i64, val_bytes[10..18], .little) };
                     c.written += 1;
                     return;
                 }
-                try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, dst);
+                if (c.arena_ptr) |fa| {
+                    try value_mod.decodeRowProjectedFlatArena(fa, val_bytes, c.num_table_cols, c.proj_slots, dst);
+                } else {
+                    try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, dst);
+                }
                 c.written += 1;
             }
         };
 
         var dctx = DecodeCtx{
             .allocator = allocator,
+            .arena_ptr = row_arena,
             .num_table_cols = plan.num_table_cols,
             .proj_slots = plan.proj_slots,
             .out_rows = out_rows,
@@ -1122,54 +1593,137 @@ pub fn execPointInSelectInto(
     }
 
     // Variable-length / non-integer PK fast path (`VARCHAR`, `TEXT`, `UUID`, etc.) when overlay is clean:
-    // encode into a single contiguous arena, sort & dedup lexicographically (0 StringHashMap!), and run 16-wide pipelined visit!
+    // encode into a zero-alloc stack arena (<= 1024 keys / 32 KiB, heap fallback above), sort by 8-byte suffix head, and run 32-wide pipelined visit!
     if (overlay.writes.items.len == 0) {
-        var key_arena: std.ArrayList(u8) = .empty;
-        defer key_arena.deinit(allocator);
-        var spans: std.ArrayList(struct { off: u32, len: u32 }) = .empty;
-        defer spans.deinit(allocator);
-        try spans.ensureTotalCapacity(allocator, plan.param_indices.len);
+        const nparams = plan.param_indices.len;
+        var stack_arena: [32768]u8 = undefined;
+        var stack_arena_len: usize = 0;
+        var heap_arena: std.ArrayList(u8) = .empty;
+        defer heap_arena.deinit(allocator);
+        var using_heap_arena = false;
+
+        var stack_items: [1024]VarSortItem = undefined;
+        const heap_items: ?[]VarSortItem = if (nparams > stack_items.len) try allocator.alloc(VarSortItem, nparams) else null;
+        defer if (heap_items) |hi| allocator.free(hi);
+        const items_buf: []VarSortItem = if (heap_items) |hi| hi else stack_items[0..nparams];
+        var icount: usize = 0;
 
         var stack_key: [128]u8 = undefined;
         var heap_key: std.ArrayList(u8) = .empty;
         defer heap_key.deinit(allocator);
+        const is_bin_text = (plan.pk_type_spec.col_type == .text and (plan.pk_collation == .binary or plan.pk_collation == .utf8mb4_bin));
+        const trim_space = (plan.pk_collation == .utf8mb4_bin);
+        const is_var_blob = (plan.pk_type_spec.col_type == .blob and !plan.pk_type_spec.is_fixed_binary);
+        const max_len_opt = plan.pk_type_spec.max_len;
+        var fast_pfx12: [12]u8 = undefined;
+        @memcpy(fast_pfx12[0..11], &plan.row_prefix);
+        fast_pfx12[11] = if (is_bin_text) 0x03 else 0x04;
+        const fast_pfx_lo = std.mem.readInt(u64, fast_pfx12[0..8], .little);
+        const fast_pfx_hi = std.mem.readInt(u32, fast_pfx12[8..12], .little);
+        var same_tag = true;
+        var first_tag: u8 = 0;
+
         for (plan.param_indices) |pidx| {
             if (pidx >= params.len) return error.MissingParameter;
             const pv = params[pidx];
             if (pv.isNull()) continue;
+
+            // Single-pass direct stack_arena encoding for binary/utf8mb4_bin VARCHAR/TEXT and VARBINARY/BLOB PKs!
+            if ((is_bin_text and pv == .text) or (is_var_blob and (pv == .blob or pv == .text))) {
+                var s: []const u8 = if (pv == .text) pv.text else pv.blob;
+                if (max_len_opt == null or s.len <= max_len_opt.?) {
+                    if (trim_space) {
+                        while (s.len > 0 and s[s.len - 1] == ' ') s = s[0 .. s.len - 1];
+                    }
+                    const klen = 14 + s.len;
+                    if (!using_heap_arena and stack_arena_len + klen <= stack_arena.len) {
+                        // Compute sort head directly from `s` in registers while checking for NUL bytes (0 store-to-load stall!)
+                        var has_zero = false;
+                        var head: u64 = 0;
+                        if (s.len >= 8) {
+                            const w0 = std.mem.readInt(u64, s[0..8], .little);
+                            if (((w0 -% 0x0101_0101_0101_0101) & ~w0 & 0x8080_8080_8080_8080) != 0) {
+                                has_zero = true;
+                            } else {
+                                head = @byteSwap(w0);
+                                if (s.len > 8) has_zero = hasZeroByteFast(s[8..]);
+                            }
+                        } else {
+                            for (s, 0..) |b, bi| {
+                                if (b == 0) {
+                                    has_zero = true;
+                                    break;
+                                }
+                                head |= @as(u64, b) << @intCast(56 - 8 * bi);
+                            }
+                        }
+                        if (!has_zero) {
+                            const off: u32 = @intCast(stack_arena_len);
+                            const dst_p = stack_arena[stack_arena_len..].ptr;
+                            std.mem.writeInt(u64, dst_p[0..8], fast_pfx_lo, .little);
+                            std.mem.writeInt(u32, dst_p[8..12], fast_pfx_hi, .little);
+                            value_mod.FlatRowArena.fastCopy(dst_p + 12, s.ptr, s.len);
+                            dst_p[12 + s.len] = 0x00;
+                            dst_p[13 + s.len] = 0x00;
+                            stack_arena_len += klen;
+                            if (icount == 0) {
+                                first_tag = fast_pfx12[11];
+                            } else if (fast_pfx12[11] != first_tag) {
+                                same_tag = false;
+                            }
+                            items_buf[icount] = .{ .head = head, .off = off, .len = @intCast(klen) };
+                            icount += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch continue;
             defer coerced.deinit(allocator);
             heap_key.clearRetainingCapacity();
             const ks = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, coerced.val, &stack_key, &heap_key);
-            const off: u32 = @intCast(key_arena.items.len);
-            try key_arena.appendSlice(allocator, ks);
-            spans.appendAssumeCapacity(.{ .off = off, .len = @intCast(ks.len) });
+            if (ks.len < 12) {
+                same_tag = false;
+            } else if (icount == 0) {
+                first_tag = ks[11];
+            } else if (ks[11] != first_tag) {
+                same_tag = false;
+            }
+            if (!using_heap_arena and stack_arena_len + ks.len <= stack_arena.len) {
+                const off: u32 = @intCast(stack_arena_len);
+                value_mod.FlatRowArena.fastCopy(stack_arena[stack_arena_len..].ptr, ks.ptr, ks.len);
+                stack_arena_len += ks.len;
+                items_buf[icount] = .{ .head = packVarKeyHead(ks), .off = off, .len = @intCast(ks.len) };
+            } else {
+                if (!using_heap_arena) {
+                    try heap_arena.ensureTotalCapacity(allocator, @max(stack_arena_len + ks.len, stack_arena.len * 2));
+                    heap_arena.appendSliceAssumeCapacity(stack_arena[0..stack_arena_len]);
+                    using_heap_arena = true;
+                }
+                const off: u32 = @intCast(heap_arena.items.len);
+                try heap_arena.appendSlice(allocator, ks);
+                items_buf[icount] = .{ .head = packVarKeyHead(ks), .off = off, .len = @intCast(ks.len) };
+            }
+            icount += 1;
         }
 
-        if (spans.items.len == 0) return 0;
-        const key_slices = try allocator.alloc([]const u8, spans.items.len);
-        defer allocator.free(key_slices);
-        for (spans.items, 0..) |sp, i| {
-            key_slices[i] = key_arena.items[sp.off .. sp.off + sp.len];
-        }
-        if (key_slices.len > 1) {
-            const Cmp = struct {
-                fn lt(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.order(u8, a, b) == .lt;
-                }
-            };
-            std.sort.pdq([]const u8, key_slices, {}, Cmp.lt);
-        }
-        var ucount: usize = 1;
-        for (key_slices[1..]) |ks| {
-            if (!std.mem.eql(u8, ks, key_slices[ucount - 1])) {
-                key_slices[ucount] = ks;
-                ucount += 1;
-            }
-        }
+        if (icount == 0) return 0;
+        var stack_scratch: [1024]VarSortItem = undefined;
+        const heap_scratch: ?[]VarSortItem = if (icount > stack_scratch.len) try allocator.alloc(VarSortItem, icount) else null;
+        defer if (heap_scratch) |hs| allocator.free(hs);
+        const scratch_items: []VarSortItem = if (heap_scratch) |hs| hs else stack_scratch[0..icount];
+
+        var stack_slices: [1024][]const u8 = undefined;
+        const heap_slices: ?[][]const u8 = if (icount > stack_slices.len) try allocator.alloc([]const u8, icount) else null;
+        defer if (heap_slices) |hs| allocator.free(hs);
+        const key_slices: [][]const u8 = if (heap_slices) |hs| hs else stack_slices[0..icount];
+        const arena_bytes: []const u8 = if (using_heap_arena) heap_arena.items else stack_arena[0..stack_arena_len];
+        const ucount = sortAndDedupVarItems(arena_bytes, items_buf[0..icount], scratch_items, key_slices, same_tag);
 
         const VarDecodeCtx = struct {
             allocator: std.mem.Allocator,
+            arena_ptr: ?*value_mod.FlatRowArena,
             num_table_cols: usize,
             proj_slots: []const usize,
             out_rows: [][]Value,
@@ -1177,12 +1731,17 @@ pub fn execPointInSelectInto(
 
             fn onFound(c: *@This(), val_bytes: []const u8) !void {
                 if (c.written >= c.out_rows.len) return error.BufferTooSmall;
-                try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, c.out_rows[c.written]);
+                if (c.arena_ptr) |fa| {
+                    try value_mod.decodeRowProjectedFlatArena(fa, val_bytes, c.num_table_cols, c.proj_slots, c.out_rows[c.written]);
+                } else {
+                    try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, c.out_rows[c.written]);
+                }
                 c.written += 1;
             }
         };
         var vctx = VarDecodeCtx{
             .allocator = allocator,
+            .arena_ptr = row_arena,
             .num_table_cols = plan.num_table_cols,
             .proj_slots = plan.proj_slots,
             .out_rows = out_rows,
@@ -1197,10 +1756,22 @@ pub fn execPointInSelectInto(
     if (res.rows.items.len > out_rows.len) return error.BufferTooSmall;
     for (res.rows.items, 0..) |row, ri| {
         if (out_rows[ri].len < row.len) return error.BufferTooSmall;
-        for (row, 0..) |*v, ci| {
-            out_rows[ri][ci].deinit(allocator);
-            out_rows[ri][ci] = v.*;
-            v.* = .null_val;
+        if (row_arena) |fa| {
+            for (row, 0..) |v, ci| {
+                out_rows[ri][ci] = switch (v) {
+                    .text => |s| .{ .text = try fa.dupeBytes(s) },
+                    .blob => |s| .{ .blob = try fa.dupeBytes(s) },
+                    .decimal => |s| .{ .decimal = try fa.dupeBytes(s) },
+                    .json => |s| .{ .json = try fa.dupeBytes(s) },
+                    else => v,
+                };
+            }
+        } else {
+            for (row, 0..) |*v, ci| {
+                out_rows[ri][ci].deinit(allocator);
+                out_rows[ri][ci] = v.*;
+                v.* = .null_val;
+            }
         }
     }
     return res.rows.items.len;
@@ -1343,49 +1914,102 @@ pub fn execPointInSelectPlan(
 
     // Variable-length / non-integer PK pipelined path when overlay is clean
     if (overlay.writes.items.len == 0) {
-        var key_arena: std.ArrayList(u8) = .empty;
-        defer key_arena.deinit(allocator);
-        var spans: std.ArrayList(struct { off: u32, len: u32 }) = .empty;
-        defer spans.deinit(allocator);
-        try spans.ensureTotalCapacity(allocator, plan.param_indices.len);
+        const nparams = plan.param_indices.len;
+        var stack_arena: [32768]u8 = undefined;
+        var stack_arena_len: usize = 0;
+        var heap_arena: std.ArrayList(u8) = .empty;
+        defer heap_arena.deinit(allocator);
+        var using_heap_arena = false;
+
+        var stack_items: [1024]VarSortItem = undefined;
+        const heap_items: ?[]VarSortItem = if (nparams > stack_items.len) try allocator.alloc(VarSortItem, nparams) else null;
+        defer if (heap_items) |hi| allocator.free(hi);
+        const items_buf: []VarSortItem = if (heap_items) |hi| hi else stack_items[0..nparams];
+        var icount: usize = 0;
 
         var stack_key: [128]u8 = undefined;
         var heap_key: std.ArrayList(u8) = .empty;
         defer heap_key.deinit(allocator);
+        const is_bin_text = (plan.pk_type_spec.col_type == .text and (plan.pk_collation == .binary or plan.pk_collation == .utf8mb4_bin));
+        const trim_space = (plan.pk_collation == .utf8mb4_bin);
+        const is_var_blob = (plan.pk_type_spec.col_type == .blob and !plan.pk_type_spec.is_fixed_binary);
+        const max_len_opt = plan.pk_type_spec.max_len;
+        var fast_pfx12: [12]u8 = undefined;
+        @memcpy(fast_pfx12[0..11], &plan.row_prefix);
+        fast_pfx12[11] = if (is_bin_text) 0x03 else 0x04;
+
         for (plan.param_indices) |pidx| {
             if (pidx >= params.len) return error.MissingParameter;
             const pv = params[pidx];
             if (pv.isNull()) continue;
+
+            // Single-pass direct stack_arena encoding for binary/utf8mb4_bin VARCHAR/TEXT and VARBINARY/BLOB PKs!
+            if ((is_bin_text and pv == .text) or (is_var_blob and (pv == .blob or pv == .text))) {
+                var s: []const u8 = if (pv == .text) pv.text else pv.blob;
+                if (max_len_opt == null or s.len <= max_len_opt.?) {
+                    if (trim_space) {
+                        while (s.len > 0 and s[s.len - 1] == ' ') s = s[0 .. s.len - 1];
+                    }
+                    const klen = 14 + s.len;
+                    if (!using_heap_arena and stack_arena_len + klen <= stack_arena.len and !hasZeroByteFast(s)) {
+                        const off: u32 = @intCast(stack_arena_len);
+                        @memcpy(stack_arena[stack_arena_len..][0..12], &fast_pfx12);
+                        @memcpy(stack_arena[stack_arena_len + 12 ..][0..s.len], s);
+                        stack_arena[stack_arena_len + 12 + s.len] = 0x00;
+                        stack_arena[stack_arena_len + 13 + s.len] = 0x00;
+                        const ks = stack_arena[stack_arena_len .. stack_arena_len + klen];
+                        stack_arena_len += klen;
+                        items_buf[icount] = .{ .head = packVarKeyHead(ks), .off = off, .len = @intCast(klen) };
+                        icount += 1;
+                        continue;
+                    }
+                }
+            }
+
             var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch continue;
             defer coerced.deinit(allocator);
             heap_key.clearRetainingCapacity();
             const ks = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, coerced.val, &stack_key, &heap_key);
-            const off: u32 = @intCast(key_arena.items.len);
-            try key_arena.appendSlice(allocator, ks);
-            spans.appendAssumeCapacity(.{ .off = off, .len = @intCast(ks.len) });
+            if (!using_heap_arena and stack_arena_len + ks.len <= stack_arena.len) {
+                const off: u32 = @intCast(stack_arena_len);
+                @memcpy(stack_arena[stack_arena_len .. stack_arena_len + ks.len], ks);
+                stack_arena_len += ks.len;
+                items_buf[icount] = .{ .head = packVarKeyHead(ks), .off = off, .len = @intCast(ks.len) };
+            } else {
+                if (!using_heap_arena) {
+                    try heap_arena.ensureTotalCapacity(allocator, @max(stack_arena_len + ks.len, stack_arena.len * 2));
+                    heap_arena.appendSliceAssumeCapacity(stack_arena[0..stack_arena_len]);
+                    using_heap_arena = true;
+                }
+                const off: u32 = @intCast(heap_arena.items.len);
+                try heap_arena.appendSlice(allocator, ks);
+                items_buf[icount] = .{ .head = packVarKeyHead(ks), .off = off, .len = @intCast(ks.len) };
+            }
+            icount += 1;
         }
 
-        if (spans.items.len == 0) return res;
-        const key_slices = try allocator.alloc([]const u8, spans.items.len);
-        defer allocator.free(key_slices);
-        for (spans.items, 0..) |sp, i| {
-            key_slices[i] = key_arena.items[sp.off .. sp.off + sp.len];
-        }
-        if (key_slices.len > 1) {
-            const Cmp = struct {
-                fn lt(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.order(u8, a, b) == .lt;
+        if (icount == 0) return res;
+        var stack_scratch: [1024]VarSortItem = undefined;
+        const heap_scratch: ?[]VarSortItem = if (icount > stack_scratch.len) try allocator.alloc(VarSortItem, icount) else null;
+        defer if (heap_scratch) |hs| allocator.free(hs);
+        const scratch_items: []VarSortItem = if (heap_scratch) |hs| hs else stack_scratch[0..icount];
+
+        var stack_slices: [1024][]const u8 = undefined;
+        const heap_slices: ?[][]const u8 = if (icount > stack_slices.len) try allocator.alloc([]const u8, icount) else null;
+        defer if (heap_slices) |hs| allocator.free(hs);
+        const key_slices: [][]const u8 = if (heap_slices) |hs| hs else stack_slices[0..icount];
+        const arena_bytes: []const u8 = if (using_heap_arena) heap_arena.items else stack_arena[0..stack_arena_len];
+        var same_tag2 = (items_buf[0].len >= 12);
+        if (same_tag2) {
+            const t0 = arena_bytes[items_buf[0].off + 11];
+            for (items_buf[1..icount]) |it| {
+                if (it.len < 12 or arena_bytes[it.off + 11] != t0) {
+                    same_tag2 = false;
+                    break;
                 }
-            };
-            std.sort.pdq([]const u8, key_slices, {}, Cmp.lt);
-        }
-        var ucount: usize = 1;
-        for (key_slices[1..]) |ks| {
-            if (!std.mem.eql(u8, ks, key_slices[ucount - 1])) {
-                key_slices[ucount] = ks;
-                ucount += 1;
             }
         }
+        const ucount = sortAndDedupVarItems(arena_bytes, items_buf[0..icount], scratch_items, key_slices, same_tag2);
 
         const VarAppendCtx = struct {
             allocator: std.mem.Allocator,
@@ -1467,13 +2091,13 @@ pub fn execPointSelectPlan(
     const pv = params[plan.param_idx];
     if (pv.isNull()) return res;
 
-    var coerced = value_mod.coerceForColumn(allocator, pv, plan.pk_type_spec, dialect) catch return res;
+    var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch return res;
     defer coerced.deinit(allocator);
 
     var stack_key: [128]u8 = undefined;
     var heap_key: std.ArrayList(u8) = .empty;
     defer heap_key.deinit(allocator);
-    const key_slice = try encodePointKeyStack(allocator, plan, coerced, &stack_key, &heap_key);
+    const key_slice = try encodePointKeyStack(allocator, plan, coerced.val, &stack_key, &heap_key);
 
     if (try overlay.getPinnedWithSlot(allocator, lsm, snap, key_slice, reader_slot)) |pinned_const| {
         var pinned = pinned_const;
@@ -1491,6 +2115,36 @@ pub fn execPointSelectPlan(
 /// Uses pinned BlockCache slices and in-place Value buffer reuse (0 malloc / 0 free per query!).
 pub fn execPointSelectInto(
     allocator: std.mem.Allocator,
+    plan: *const PointSelectPlan,
+    overlay: *const TxOverlay,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_row: []Value,
+) !bool {
+    return execPointSelectIntoImpl(allocator, null, plan, overlay, lsm, snap, params, dialect, reader_slot, out_row);
+}
+
+pub fn execPointSelectIntoArena(
+    allocator: std.mem.Allocator,
+    row_arena: *value_mod.FlatRowArena,
+    plan: *const PointSelectPlan,
+    overlay: *const TxOverlay,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_row: []Value,
+) !bool {
+    return execPointSelectIntoImpl(allocator, row_arena, plan, overlay, lsm, snap, params, dialect, reader_slot, out_row);
+}
+
+fn execPointSelectIntoImpl(
+    allocator: std.mem.Allocator,
+    row_arena: ?*value_mod.FlatRowArena,
     plan: *const PointSelectPlan,
     overlay: *const TxOverlay,
     lsm: *lsm_mod.LSMTree,
@@ -1542,27 +2196,33 @@ pub fn execPointSelectInto(
         return lsm.visitPoint20BWithSlot(allocator, &key_buf, snap, reader_slot, &dctx, DecodeOneCtx.onFound);
     }
 
-    var coerced = value_mod.coerceForColumn(allocator, pv, plan.pk_type_spec, dialect) catch return false;
+    var coerced = value_mod.coerceForColumnBorrowed(allocator, pv, plan.pk_type_spec, dialect) catch return false;
     defer coerced.deinit(allocator);
 
     var stack_key: [128]u8 = undefined;
     var heap_key: std.ArrayList(u8) = .empty;
     defer heap_key.deinit(allocator);
-    const key_slice = try encodePointKeyStack(allocator, plan, coerced, &stack_key, &heap_key);
+    const key_slice = try encodePointKeyStack(allocator, plan, coerced.val, &stack_key, &heap_key);
 
     if (overlay.writes.items.len == 0) {
         const DecodeVarCtx = struct {
             allocator: std.mem.Allocator,
+            arena_ptr: ?*value_mod.FlatRowArena,
             num_table_cols: usize,
             proj_slots: []const usize,
             out_row: []Value,
 
             fn onFound(c: *@This(), val_bytes: []const u8) !void {
-                try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, c.out_row);
+                if (c.arena_ptr) |fa| {
+                    try value_mod.decodeRowProjectedFlatArena(fa, val_bytes, c.num_table_cols, c.proj_slots, c.out_row);
+                } else {
+                    try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, c.out_row);
+                }
             }
         };
         var dctx = DecodeVarCtx{
             .allocator = allocator,
+            .arena_ptr = row_arena,
             .num_table_cols = plan.num_table_cols,
             .proj_slots = plan.proj_slots,
             .out_row = out_row,
@@ -1573,8 +2233,265 @@ pub fn execPointSelectInto(
     var pinned = (try overlay.getPinnedWithSlot(allocator, lsm, snap, key_slice, reader_slot)) orelse return false;
     defer pinned.release();
 
-    try value_mod.decodeRowProjectedReuse(allocator, pinned.value, plan.num_table_cols, plan.proj_slots, out_row);
+    if (row_arena) |fa| {
+        try value_mod.decodeRowProjectedFlatArena(fa, pinned.value, plan.num_table_cols, plan.proj_slots, out_row);
+    } else {
+        try value_mod.decodeRowProjectedReuse(allocator, pinned.value, plan.num_table_cols, plan.proj_slots, out_row);
+    }
     return true;
+}
+
+const ResolvedRangeBounds = struct {
+    empty: bool = false,
+    lower: []const u8 = &.{},
+    lower_inclusive: bool = true,
+    upper: []const u8 = &.{},
+    upper_inclusive: bool = false,
+    limit: usize = 0,
+};
+
+fn resolveRangeBoundsStack(
+    allocator: std.mem.Allocator,
+    plan: *const RangeLimitSelectPlan,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    lo_stack: *[128]u8,
+    lo_heap: *std.ArrayList(u8),
+    hi_stack: *[128]u8,
+    hi_heap: *std.ArrayList(u8),
+) !ResolvedRangeBounds {
+    const lim: usize = switch (plan.limit_source) {
+        .constant => |c| c,
+        .param => |pi| blk: {
+            if (pi >= params.len) return error.MissingParameter;
+            const lv = params[pi];
+            if (lv.isNull()) return .{ .empty = true };
+            const li = lv.toInt64() catch return .{ .empty = true };
+            if (li <= 0) return .{ .empty = true };
+            break :blk @intCast(li);
+        },
+    };
+    if (lim == 0) return .{ .empty = true };
+
+    var res = ResolvedRangeBounds{
+        .lower = &plan.row_prefix,
+        .lower_inclusive = true,
+        .upper = &plan.row_range_end,
+        .upper_inclusive = false,
+        .limit = lim,
+    };
+
+    if (plan.lower_source != .none) {
+        const raw_v: Value = switch (plan.lower_source) {
+            .param => |pi| if (pi < params.len) params[pi] else return error.MissingParameter,
+            .constant => |cv| cv,
+            .none => unreachable,
+        };
+        if (raw_v.isNull()) return .{ .empty = true };
+        if (raw_v == .integer and plan.pk_type_spec.col_type == .integer) {
+            @memcpy(lo_stack[0..11], &plan.row_prefix);
+            lo_stack[11] = 0x01;
+            const enc_u: u64 = @as(u64, @bitCast(raw_v.integer)) ^ (@as(u64, 1) << 63);
+            std.mem.writeInt(u64, lo_stack[12..20], enc_u, .big);
+            res.lower = lo_stack[0..20];
+        } else {
+            var coerced = value_mod.coerceForColumnBorrowed(allocator, raw_v, plan.pk_type_spec, dialect) catch return .{ .empty = true };
+            defer coerced.deinit(allocator);
+            res.lower = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, coerced.val, lo_stack, lo_heap);
+        }
+        res.lower_inclusive = plan.lower_inclusive;
+    }
+
+    if (plan.upper_source != .none) {
+        const raw_v: Value = switch (plan.upper_source) {
+            .param => |pi| if (pi < params.len) params[pi] else return error.MissingParameter,
+            .constant => |cv| cv,
+            .none => unreachable,
+        };
+        if (raw_v.isNull()) return .{ .empty = true };
+        if (raw_v == .integer and plan.pk_type_spec.col_type == .integer) {
+            @memcpy(hi_stack[0..11], &plan.row_prefix);
+            hi_stack[11] = 0x01;
+            const enc_u: u64 = @as(u64, @bitCast(raw_v.integer)) ^ (@as(u64, 1) << 63);
+            std.mem.writeInt(u64, hi_stack[12..20], enc_u, .big);
+            res.upper = hi_stack[0..20];
+        } else {
+            var coerced = value_mod.coerceForColumnBorrowed(allocator, raw_v, plan.pk_type_spec, dialect) catch return .{ .empty = true };
+            defer coerced.deinit(allocator);
+            res.upper = try encodeSinglePkKeyStack(allocator, &plan.row_prefix, plan.pk_collation, coerced.val, hi_stack, hi_heap);
+        }
+        res.upper_inclusive = plan.upper_inclusive;
+    }
+
+    const ord = std.mem.order(u8, res.lower, res.upper);
+    if (ord == .gt or (ord == .eq and !(res.lower_inclusive and res.upper_inclusive))) {
+        return .{ .empty = true };
+    }
+    return res;
+}
+
+pub fn execRangeLimitSelectPlan(
+    allocator: std.mem.Allocator,
+    plan: *const RangeLimitSelectPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+) !ExecResult {
+    var res = ExecResult.init(allocator);
+    errdefer res.deinit();
+
+    try res.columns.ensureTotalCapacity(allocator, plan.proj_names.len);
+    for (plan.proj_names, 0..) |nm, i| {
+        try res.addColumn(nm, plan.proj_specs[i]);
+    }
+
+    var lo_stack: [128]u8 = undefined;
+    var lo_heap: std.ArrayList(u8) = .empty;
+    defer lo_heap.deinit(allocator);
+    var hi_stack: [128]u8 = undefined;
+    var hi_heap: std.ArrayList(u8) = .empty;
+    defer hi_heap.deinit(allocator);
+
+    const bounds = try resolveRangeBoundsStack(allocator, plan, params, dialect, &lo_stack, &lo_heap, &hi_stack, &hi_heap);
+    if (bounds.empty) return res;
+
+    try res.rows.ensureTotalCapacity(allocator, @min(bounds.limit, 1024));
+
+    const VisitCtx = struct {
+        allocator: std.mem.Allocator,
+        plan: *const RangeLimitSelectPlan,
+        res: *ExecResult,
+
+        fn onFound(c: *@This(), _: []const u8, val_bytes: []const u8) !void {
+            const row = try c.allocator.alloc(Value, c.plan.proj_slots.len);
+            @memset(row, .null_val);
+            errdefer {
+                for (row) |*v| v.deinit(c.allocator);
+                c.allocator.free(row);
+            }
+            try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.plan.num_table_cols, c.plan.proj_slots, row);
+            try c.res.rows.append(c.allocator, row);
+        }
+    };
+    var vctx = VisitCtx{
+        .allocator = allocator,
+        .plan = plan,
+        .res = &res,
+    };
+    _ = try lsm.visitRangeLimitWithSlot(
+        allocator,
+        bounds.lower,
+        bounds.lower_inclusive,
+        bounds.upper,
+        bounds.upper_inclusive,
+        bounds.limit,
+        snap,
+        reader_slot,
+        &vctx,
+        VisitCtx.onFound,
+    );
+    return res;
+}
+
+pub fn execRangeLimitSelectInto(
+    allocator: std.mem.Allocator,
+    plan: *const RangeLimitSelectPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    return execRangeLimitSelectIntoImpl(allocator, null, plan, lsm, snap, params, dialect, reader_slot, out_rows);
+}
+
+pub fn execRangeLimitSelectIntoArena(
+    allocator: std.mem.Allocator,
+    row_arena: *value_mod.FlatRowArena,
+    plan: *const RangeLimitSelectPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    return execRangeLimitSelectIntoImpl(allocator, row_arena, plan, lsm, snap, params, dialect, reader_slot, out_rows);
+}
+
+fn execRangeLimitSelectIntoImpl(
+    allocator: std.mem.Allocator,
+    row_arena: ?*value_mod.FlatRowArena,
+    plan: *const RangeLimitSelectPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    var lo_stack: [128]u8 = undefined;
+    var lo_heap: std.ArrayList(u8) = .empty;
+    defer lo_heap.deinit(allocator);
+    var hi_stack: [128]u8 = undefined;
+    var hi_heap: std.ArrayList(u8) = .empty;
+    defer hi_heap.deinit(allocator);
+
+    const bounds = try resolveRangeBoundsStack(allocator, plan, params, dialect, &lo_stack, &lo_heap, &hi_stack, &hi_heap);
+    if (bounds.empty) return 0;
+    if (bounds.limit > out_rows.len) return error.BufferTooSmall;
+    for (out_rows[0..bounds.limit]) |r| {
+        if (r.len < plan.proj_slots.len) return error.BufferTooSmall;
+    }
+
+    const fast_2int = (plan.num_table_cols == 2 and plan.proj_slots.len == 2 and plan.proj_slots[0] == 0 and plan.proj_slots[1] == 1);
+    const VisitIntoCtx = struct {
+        allocator: std.mem.Allocator,
+        arena_ptr: ?*value_mod.FlatRowArena,
+        num_table_cols: usize,
+        proj_slots: []const usize,
+        out_rows: [][]Value,
+        fast_2int: bool,
+        count: usize = 0,
+
+        fn onFound(c: *@This(), _: []const u8, val_bytes: []const u8) !void {
+            const dst = c.out_rows[c.count];
+            if (c.fast_2int and val_bytes.len == 18 and val_bytes[0] == 1 and val_bytes[9] == 1 and
+                dst[0] != .text and dst[0] != .blob and dst[1] != .text and dst[1] != .blob)
+            {
+                dst[0] = .{ .integer = std.mem.readInt(i64, val_bytes[1..9], .little) };
+                dst[1] = .{ .integer = std.mem.readInt(i64, val_bytes[10..18], .little) };
+            } else if (c.arena_ptr) |fa| {
+                try value_mod.decodeRowProjectedFlatArena(fa, val_bytes, c.num_table_cols, c.proj_slots, dst);
+            } else {
+                try value_mod.decodeRowProjectedReuse(c.allocator, val_bytes, c.num_table_cols, c.proj_slots, dst);
+            }
+            c.count += 1;
+        }
+    };
+    var vctx = VisitIntoCtx{
+        .allocator = allocator,
+        .arena_ptr = row_arena,
+        .num_table_cols = plan.num_table_cols,
+        .proj_slots = plan.proj_slots,
+        .out_rows = out_rows,
+        .fast_2int = fast_2int,
+    };
+    return lsm.visitRangeLimitWithSlot(
+        allocator,
+        bounds.lower,
+        bounds.lower_inclusive,
+        bounds.upper,
+        bounds.upper_inclusive,
+        bounds.limit,
+        snap,
+        reader_slot,
+        &vctx,
+        VisitIntoCtx.onFound,
+    );
 }
 
 /// Per-session prepared plan cache keyed by SQL text, automatically invalidated when `catalog.version` advances.

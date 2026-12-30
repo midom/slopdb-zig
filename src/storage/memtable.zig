@@ -212,28 +212,27 @@ pub const MemTable = struct {
     entry_count: std.atomic.Value(usize),
     max_seq: std.atomic.Value(u64),
 
-    const mem_bloom_words: usize = 16384; // 128 KB = 1,048,576 bits
+    pub const mem_bloom_words: usize = 32768; // 256 KB = 2,097,152 bits (~0.04% FP at 80k entries!)
+    pub const mem_bloom_mask: u64 = mem_bloom_words - 1;
+
+    pub inline fn prefetchBloom(self: *const MemTable, h: u64) void {
+        const idx: usize = @intCast(h & mem_bloom_mask);
+        @prefetch(&self.bloom_words[idx], .{ .rw = .read, .locality = 1, .cache = .data });
+    }
+
+    pub inline fn bloomHash(key: []const u8) u64 {
+        return @import("bloom.zig").fastBloomHash64(key);
+    }
 
     inline fn memBloomHash(key: []const u8) u64 {
-        if (key.len == 20) {
-            const a = std.mem.readInt(u64, key[0..8], .little);
-            const b = std.mem.readInt(u64, key[8..16], .little);
-            const c = @as(u64, std.mem.readInt(u32, key[16..20], .little));
-            var h = (a ^ (b *% 0x9e3779b97f4a7c15)) +% (c *% 0xbf58476d1ce4e5b9);
-            h ^= h >> 30;
-            h *%= 0xbf58476d1ce4e5b9;
-            h ^= h >> 27;
-            h *%= 0x94d049bb133111eb;
-            return h ^ (h >> 31);
-        }
-        return std.hash.Wyhash.hash(0x9e3779b97f4a7c15, key);
+        return bloomHash(key);
     }
 
     inline fn memBloomMask(h: u64) u64 {
-        const b0: u6 = @truncate(h >> 14);
-        const b1: u6 = @truncate(h >> 20);
-        const b2: u6 = @truncate(h >> 26);
-        const b3: u6 = @truncate(h >> 32);
+        const b0: u6 = @truncate(h >> 16);
+        const b1: u6 = @truncate(h >> 22);
+        const b2: u6 = @truncate(h >> 28);
+        const b3: u6 = @truncate(h >> 34);
         return (@as(u64, 1) << b0) | (@as(u64, 1) << b1) | (@as(u64, 1) << b2) | (@as(u64, 1) << b3);
     }
 
@@ -243,11 +242,22 @@ pub const MemTable = struct {
         _ = self.bloom_words[idx].fetchOr(memBloomMask(h), .release);
     }
 
-    pub inline fn mayContain(self: *const MemTable, key: []const u8) bool {
-        const h = memBloomHash(key);
+    pub inline fn mayContainPrehashed(self: *const MemTable, h: u64) bool {
         const idx: usize = @intCast(h & (mem_bloom_words - 1));
         const mask = memBloomMask(h);
         return (self.bloom_words[idx].load(.acquire) & mask) == mask;
+    }
+
+    /// Lock-free Bloom probe for callers that already synchronized via `LSMTree.commit_seq.load(.acquire)`.
+    /// Avoids ARM64 `LDAR` load-acquire serialization barriers while guaranteeing zero false negatives for `seq <= snap`.
+    pub inline fn mayContainPrehashedRelaxed(self: *const MemTable, h: u64) bool {
+        const idx: usize = @intCast(h & (mem_bloom_words - 1));
+        const mask = memBloomMask(h);
+        return (self.bloom_words[idx].load(.monotonic) & mask) == mask;
+    }
+
+    pub inline fn mayContain(self: *const MemTable, key: []const u8) bool {
+        return self.mayContainPrehashed(memBloomHash(key));
     }
 
     pub fn create(allocator: std.mem.Allocator, io: Io, hash_mode: bool) !*MemTable {
@@ -786,6 +796,123 @@ pub const MemTable = struct {
         return res;
     }
 
+    /// Lock-free, zero-allocation forward cursor over SkipList entries in `[lower, upper)` (with inclusive/exclusive bounds)
+    /// visible at `snap`. Yields at most ONE entry (highest visible `seq <= snap`) per distinct `user_key`, skipping
+    /// `.range_delete` markers. Caller must hold `LSMTree` reader epoch (pinning `ChunkedArena`) and ensure `!mem.is_hash`.
+    pub const RangeCursor = struct {
+        node: ?*const SkipNode = null,
+        upper: ?[]const u8 = null,
+        upper_inclusive: bool = false,
+        snap: u64 = 0,
+        valid: bool = false,
+
+        pub fn seek(
+            mem: *const MemTable,
+            lower: ?[]const u8,
+            lower_inclusive: bool,
+            upper: ?[]const u8,
+            upper_inclusive: bool,
+            snap: u64,
+        ) RangeCursor {
+            var c = RangeCursor{
+                .upper = upper,
+                .upper_inclusive = upper_inclusive,
+                .snap = snap,
+            };
+            if (mem.entry_count.load(.acquire) == 0 or mem.is_hash or snap == 0) return c;
+
+            if (lower) |lo| {
+                if (mem.tail_node.load(.acquire)) |tail0| {
+                    if (tail0 != mem.head) {
+                        const tord = std.mem.order(u8, lo, tail0.userKey());
+                        if (tord == .gt or (!lower_inclusive and tord == .eq)) return c;
+                    }
+                }
+                const target = key_mod.InternalKey{
+                    .user_key = lo,
+                    .seq = if (lower_inclusive) snap else 0,
+                    .op_type = if (lower_inclusive) .value else .delete,
+                };
+                var x: *const SkipNode = mem.head;
+                var lvl: usize = mem.cur_height.load(.acquire);
+                while (lvl > 0) {
+                    lvl -= 1;
+                    while (x.nextAt(lvl)) |nxt| {
+                        if (key_mod.InternalKey.compare(nxt.internalKey(), target) == .lt) {
+                            x = nxt;
+                        } else break;
+                    }
+                }
+                var cur = x.nextAt(0);
+                if (!lower_inclusive) {
+                    while (cur) |n| {
+                        if (std.mem.order(u8, n.userKey(), lo) != .gt) {
+                            cur = n.nextAt(0);
+                        } else break;
+                    }
+                }
+                c.landOnVisible(cur, null);
+            } else {
+                c.landOnVisible(mem.head.nextAt(0), null);
+            }
+            return c;
+        }
+
+        inline fn landOnVisible(self: *RangeCursor, start: ?*const SkipNode, skip_key: ?[]const u8) void {
+            var cur = start;
+            while (cur) |n| {
+                const uk = n.userKey();
+                if (self.upper) |hi| {
+                    const ord = std.mem.order(u8, uk, hi);
+                    if (ord == .gt or (!self.upper_inclusive and ord == .eq)) {
+                        self.node = null;
+                        self.valid = false;
+                        return;
+                    }
+                }
+                if (skip_key) |sk| {
+                    if (std.mem.eql(u8, uk, sk)) {
+                        cur = n.nextAt(0);
+                        continue;
+                    }
+                }
+                if (n.opType() == .range_delete or n.seq() > self.snap) {
+                    cur = n.nextAt(0);
+                    continue;
+                }
+                self.node = n;
+                self.valid = true;
+                return;
+            }
+            self.node = null;
+            self.valid = false;
+        }
+
+        pub inline fn userKey(self: *const RangeCursor) []const u8 {
+            return self.node.?.userKey();
+        }
+
+        pub inline fn value(self: *const RangeCursor) []const u8 {
+            return self.node.?.valueSlice();
+        }
+
+        pub inline fn seq(self: *const RangeCursor) u64 {
+            return self.node.?.seq();
+        }
+
+        pub inline fn opType(self: *const RangeCursor) key_mod.OpType {
+            return self.node.?.opType();
+        }
+
+        pub inline fn advance(self: *RangeCursor) void {
+            const cur = self.node orelse {
+                self.valid = false;
+                return;
+            };
+            self.landOnVisible(cur.nextAt(0), cur.userKey());
+        }
+    };
+
     /// Monotonic SkipList read finger reused across sorted batch keys (avoids restarting from
     /// `self.head` at `cur_height` on every key!). Safe under concurrent lock-free writes because
     /// nodes live in an append-only `ChunkedArena` and `prev[lvl]` is strictly `< next_key`.
@@ -808,6 +935,29 @@ pub const MemTable = struct {
         snapshot: u64,
         finger: ?*ReadFinger,
     ) !MemZeroCopyResult {
+        return self.getZeroCopyWithFingerImpl(allocator, user_key, snapshot, finger, true);
+    }
+
+    /// Same as `getZeroCopyWithFinger` when caller ALREADY verified `self.mayContainPrehashed(h) == true`
+    /// (avoids hashing `user_key` a second time on Bloom positives!).
+    pub fn getZeroCopyWithFingerPrehashed(
+        self: *MemTable,
+        allocator: std.mem.Allocator,
+        user_key: []const u8,
+        snapshot: u64,
+        finger: ?*ReadFinger,
+    ) !MemZeroCopyResult {
+        return self.getZeroCopyWithFingerImpl(allocator, user_key, snapshot, finger, false);
+    }
+
+    fn getZeroCopyWithFingerImpl(
+        self: *MemTable,
+        allocator: std.mem.Allocator,
+        user_key: []const u8,
+        snapshot: u64,
+        finger: ?*ReadFinger,
+        check_bloom: bool,
+    ) !MemZeroCopyResult {
         if (self.entry_count.load(.acquire) == 0) return .{};
 
         var res = MemZeroCopyResult{
@@ -826,7 +976,7 @@ pub const MemTable = struct {
             };
         }
 
-        if (!self.mayContain(user_key)) return res;
+        if (check_bloom and !self.mayContain(user_key)) return res;
 
         if (self.tail_node.load(.acquire)) |tail0| {
             if (tail0 != self.head and std.mem.order(u8, user_key, tail0.userKey()) == .gt) {

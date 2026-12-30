@@ -712,6 +712,7 @@ pub const Session = struct {
             .parsed = parsed,
             .plan = .none,
             .schema_version = 0,
+            .query_arena = value_mod.FlatRowArena.init(self.allocator),
         };
         return ps;
     }
@@ -878,6 +879,19 @@ pub const Session = struct {
                             self.dialect,
                             self.reader_slot,
                         );
+                    },
+                    .range_limit_select => |*rls| {
+                        if (self.overlay.writes.items.len == 0) {
+                            return prepared_plan.execRangeLimitSelectPlan(
+                                self.allocator,
+                                rls,
+                                self.db.lsm,
+                                snap,
+                                params,
+                                self.dialect,
+                                self.reader_slot,
+                            );
+                        }
                     },
                     .insert_plan => |*ip| {
                         if (implicit_tx and !self.db.opts.replica and self.db.replication == null and !ip.temporary and self.overlay.writes.items.len == 0) {
@@ -1368,8 +1382,10 @@ pub const PreparedStmt = struct {
     parsed: ast.ParsedStatement,
     plan: prepared_plan.CompiledPlan,
     schema_version: u64,
+    query_arena: value_mod.FlatRowArena,
 
     pub fn close(self: *PreparedStmt) void {
+        self.query_arena.deinit();
         self.plan.deinit(self.allocator);
         self.parsed.deinit();
         self.allocator.destroy(self);
@@ -1385,7 +1401,7 @@ pub const PreparedStmt = struct {
 
     pub fn exec(self: *PreparedStmt, params: []const Value) !ExecResult {
         const sess = self.session;
-        if (!sess.tx_aborted and sess.db.replication == null and params.len > 0) {
+        if (!sess.tx_aborted and sess.db.replication == null) {
             if (self.parsed.stmt == .query and self.parsed.stmt.query.locking.mode == .none) {
                 var fast_snap: ?lsm_mod.SnapshotHandle = null;
                 const snap = if (sess.in_tx and sess.isolation == .repeatable_read) blk: {
@@ -1402,7 +1418,7 @@ pub const PreparedStmt = struct {
 
                 const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
                 self.ensurePlanLocked();
-                if (self.plan == .point_select) {
+                if (self.plan == .point_select and params.len > 0) {
                     defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
                     return prepared_plan.execPointSelectPlan(
                         self.allocator,
@@ -1414,7 +1430,7 @@ pub const PreparedStmt = struct {
                         sess.dialect,
                         sess.reader_slot,
                     );
-                } else if (self.plan == .point_in_select) {
+                } else if (self.plan == .point_in_select and params.len > 0) {
                     defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
                     return prepared_plan.execPointInSelectPlan(
                         self.allocator,
@@ -1426,9 +1442,20 @@ pub const PreparedStmt = struct {
                         sess.dialect,
                         sess.reader_slot,
                     );
+                } else if (self.plan == .range_limit_select and sess.overlay.writes.items.len == 0) {
+                    defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                    return prepared_plan.execRangeLimitSelectPlan(
+                        self.allocator,
+                        &self.plan.range_limit_select,
+                        sess.db.lsm,
+                        snap,
+                        params,
+                        sess.dialect,
+                        sess.reader_slot,
+                    );
                 }
                 sess.db.exitCatalogRead(sess.reader_slot, used_slot);
-            } else if (!sess.db.opts.replica and (self.parsed.stmt == .insert or self.parsed.stmt == .update or self.parsed.stmt == .delete)) {
+            } else if (params.len > 0 and !sess.db.opts.replica and (self.parsed.stmt == .insert or self.parsed.stmt == .update or self.parsed.stmt == .delete)) {
                 const implicit_tx = !sess.in_tx and sess.autocommit;
                 if (implicit_tx or sess.in_tx) {
                     var fast_snap: ?lsm_mod.SnapshotHandle = null;
@@ -1633,10 +1660,11 @@ pub const PreparedStmt = struct {
         return true;
     }
 
-    /// Zero-allocation multi-row execution for `WHERE pk IN (?, ?, ...)` writing directly
-    /// into caller-owned `out_rows` (reusing existing BLOB/TEXT buffers in-place across queries!).
-    /// Returns the number of matching rows written into `out_rows`.
-    pub fn queryRowsInto(self: *PreparedStmt, params: []const Value, out_rows: [][]Value) !usize {
+    /// Same as `queryRowInto`, but variable-length `TEXT`/`BLOB` slices in `out_row` are bump-allocated
+    /// from the statement's internal reusable arena (valid until the next `queryRowBorrowed` /
+    /// `queryRowsBorrowed` / `close` call on this statement -> 0 malloc/free per query!).
+    pub fn queryRowBorrowed(self: *PreparedStmt, params: []const Value, out_row: []Value) !bool {
+        self.query_arena.reset();
         const sess = self.session;
         if (!sess.tx_aborted and sess.db.replication == null and params.len > 0 and self.parsed.stmt == .query and self.parsed.stmt.query.locking.mode == .none) {
             var fast_snap: ?lsm_mod.SnapshotHandle = null;
@@ -1654,12 +1682,151 @@ pub const PreparedStmt = struct {
 
             const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
             self.ensurePlanLocked();
-            if (self.plan == .point_in_select) {
+            if (self.plan == .point_select) {
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                return prepared_plan.execPointSelectIntoArena(
+                    self.allocator,
+                    &self.query_arena,
+                    &self.plan.point_select,
+                    &sess.overlay,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    sess.reader_slot,
+                    out_row,
+                );
+            }
+            sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+        }
+
+        var res = try sess.execParsed(&self.parsed, params);
+        defer res.deinit();
+        if (res.rows.items.len == 0) return false;
+        const row = res.rows.items[0];
+        if (out_row.len < row.len) return error.BufferTooSmall;
+        for (row, 0..) |v, i| {
+            out_row[i] = switch (v) {
+                .text => |s| .{ .text = try self.query_arena.dupeBytes(s) },
+                .blob => |s| .{ .blob = try self.query_arena.dupeBytes(s) },
+                .decimal => |s| .{ .decimal = try self.query_arena.dupeBytes(s) },
+                .json => |s| .{ .json = try self.query_arena.dupeBytes(s) },
+                else => v,
+            };
+        }
+        return true;
+    }
+
+    /// Same as `queryRowsInto`, but variable-length `TEXT`/`BLOB` slices in `out_rows` are bump-allocated
+    /// from the statement's internal reusable arena (valid until the next `queryRowBorrowed` /
+    /// `queryRowsBorrowed` / `close` call on this statement -> 0 malloc/free per query!).
+    pub fn queryRowsBorrowed(self: *PreparedStmt, params: []const Value, out_rows: [][]Value) !usize {
+        self.query_arena.reset();
+        const sess = self.session;
+        if (!sess.tx_aborted and sess.db.replication == null and self.parsed.stmt == .query and self.parsed.stmt.query.locking.mode == .none) {
+            var fast_snap: ?lsm_mod.SnapshotHandle = null;
+            const snap = if (sess.in_tx and sess.isolation == .repeatable_read) blk: {
+                if (sess.consistent_snapshot == null) {
+                    sess.consistent_snapshot = try sess.db.lsm.snapshot();
+                }
+                break :blk sess.consistent_snapshot.?;
+            } else blk: {
+                const fh = try sess.db.lsm.acquireSlotSnapshot(sess.reader_slot);
+                fast_snap = fh;
+                break :blk fh.seq;
+            };
+            defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
+
+            const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
+            self.ensurePlanLocked();
+            if (self.plan == .point_in_select and params.len > 0) {
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                return prepared_plan.execPointInSelectIntoArena(
+                    self.allocator,
+                    &self.query_arena,
+                    &self.plan.point_in_select,
+                    &sess.overlay,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    sess.reader_slot,
+                    out_rows,
+                );
+            } else if (self.plan == .range_limit_select and sess.overlay.writes.items.len == 0) {
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                return prepared_plan.execRangeLimitSelectIntoArena(
+                    self.allocator,
+                    &self.query_arena,
+                    &self.plan.range_limit_select,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    sess.reader_slot,
+                    out_rows,
+                );
+            }
+            sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+        }
+
+        var res = try sess.execParsed(&self.parsed, params);
+        defer res.deinit();
+        if (res.rows.items.len > out_rows.len) return error.BufferTooSmall;
+        for (res.rows.items, 0..) |row, ri| {
+            if (out_rows[ri].len < row.len) return error.BufferTooSmall;
+            for (row, 0..) |v, ci| {
+                out_rows[ri][ci] = switch (v) {
+                    .text => |s| .{ .text = try self.query_arena.dupeBytes(s) },
+                    .blob => |s| .{ .blob = try self.query_arena.dupeBytes(s) },
+                    .decimal => |s| .{ .decimal = try self.query_arena.dupeBytes(s) },
+                    .json => |s| .{ .json = try self.query_arena.dupeBytes(s) },
+                    else => v,
+                };
+            }
+        }
+        return res.rows.items.len;
+    }
+
+    /// Zero-allocation multi-row execution for `WHERE pk IN (?, ?, ...)` writing directly
+    /// into caller-owned `out_rows` (reusing existing BLOB/TEXT buffers in-place across queries!).
+    /// Returns the number of matching rows written into `out_rows`.
+    pub fn queryRowsInto(self: *PreparedStmt, params: []const Value, out_rows: [][]Value) !usize {
+        const sess = self.session;
+        if (!sess.tx_aborted and sess.db.replication == null and self.parsed.stmt == .query and self.parsed.stmt.query.locking.mode == .none) {
+            var fast_snap: ?lsm_mod.SnapshotHandle = null;
+            const snap = if (sess.in_tx and sess.isolation == .repeatable_read) blk: {
+                if (sess.consistent_snapshot == null) {
+                    sess.consistent_snapshot = try sess.db.lsm.snapshot();
+                }
+                break :blk sess.consistent_snapshot.?;
+            } else blk: {
+                const fh = try sess.db.lsm.acquireSlotSnapshot(sess.reader_slot);
+                fast_snap = fh;
+                break :blk fh.seq;
+            };
+            defer if (fast_snap) |fh| sess.db.lsm.releaseFastSnapshot(fh);
+
+            const used_slot = sess.db.enterCatalogRead(sess.reader_slot);
+            self.ensurePlanLocked();
+            if (self.plan == .point_in_select and params.len > 0) {
                 defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
                 return prepared_plan.execPointInSelectInto(
                     self.allocator,
                     &self.plan.point_in_select,
                     &sess.overlay,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    sess.reader_slot,
+                    out_rows,
+                );
+            } else if (self.plan == .range_limit_select and sess.overlay.writes.items.len == 0) {
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                return prepared_plan.execRangeLimitSelectInto(
+                    self.allocator,
+                    &self.plan.range_limit_select,
                     sess.db.lsm,
                     snap,
                     params,
@@ -2252,4 +2419,144 @@ test "generalized ZFB2 var-values, VARCHAR PK IN/point reads, and live parallel 
     if (wctx.err) |e| return e;
     if (r1.err) |e| return e;
     if (r2.err) |e| return e;
+}
+
+test "range-limit fast path across int64 ZFB1, ZFB2, varchar ZFB3, tombstones, and MVCC" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    defer allocator.free(path);
+
+    const db = try Database.open(allocator, io, path, .{
+        .disable_wal_sync = true,
+        .block_size = 512, // small blocks so LIMIT 10 crosses multiple ZFB blocks!
+        .block_cache_size = 16 * 1024 * 1024,
+    });
+    defer db.close() catch {};
+
+    const sess = try db.newSession(.native);
+    defer sess.close();
+
+    // 1. int64:int64 (ZFB1) across multiple flushed SSTables + live MemTable updates & tombstones
+    {
+        var r = try sess.exec("CREATE TABLE kv (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)", &.{});
+        r.deinit();
+        const ins = try sess.prepare("INSERT INTO kv VALUES (?, ?)");
+        defer ins.close();
+        try sess.begin(.{});
+        for (1..251) |i| {
+            const id: i64 = @intCast(i);
+            var ir = try ins.exec(&.{ .{ .integer = id }, .{ .integer = id * 10 } });
+            ir.deinit();
+        }
+        try sess.commit(.default);
+        try db.lsm.flush();
+
+        try sess.begin(.{});
+        for (251..501) |i| {
+            const id: i64 = @intCast(i);
+            var ir = try ins.exec(&.{ .{ .integer = id }, .{ .integer = id * 10 } });
+            ir.deinit();
+        }
+        try sess.commit(.default);
+        try db.lsm.flush();
+
+        // Flush an overlapping L0 SSTable with an older update to 248 (creating a 3-way tie across L0_a, L0_b, and MemTable!)
+        var up0 = try sess.exec("UPDATE kv SET v = 77777 WHERE id = 248", &.{});
+        up0.deinit();
+        try db.lsm.flush();
+        var up0b = try sess.exec("UPDATE kv SET v = 88888 WHERE id = 248", &.{});
+        up0b.deinit();
+        try db.lsm.flush();
+
+        // Live MemTable update + tombstone right inside a LIMIT 10 window!
+        var up1 = try sess.exec("UPDATE kv SET v = 99999 WHERE id = 248", &.{});
+        up1.deinit();
+        var d1 = try sess.exec("DELETE FROM kv WHERE id = 250", &.{});
+        d1.deinit();
+        var d2 = try sess.exec("DELETE FROM kv WHERE id = 251", &.{});
+        d2.deinit();
+
+        const q = try sess.prepare("SELECT id, v FROM kv WHERE id > ? ORDER BY id LIMIT 10");
+        defer q.close();
+
+        var grid: [10][2]Value = undefined;
+        var slices: [10][]Value = undefined;
+        for (&grid, 0..) |*row, ri| {
+            row.* = .{ .null_val, .null_val };
+            slices[ri] = row[0..2];
+        }
+
+        // First call populates cache (pinned fallback), second call hits 100% lock-free ZFB1 fast path!
+        for (0..2) |_| {
+            const n = try q.queryRowsInto(&.{.{ .integer = 245 }}, &slices);
+            try std.testing.expectEqual(@as(usize, 10), n);
+            const expected_ids = [_]i64{ 246, 247, 248, 249, 252, 253, 254, 255, 256, 257 };
+            for (expected_ids, 0..) |eid, i| {
+                try std.testing.expectEqual(eid, slices[i][0].integer);
+                const ev: i64 = if (eid == 248) 99999 else eid * 10;
+                try std.testing.expectEqual(ev, slices[i][1].integer);
+            }
+        }
+
+        // Test upper bound + inclusive >= + ad-hoc sess.exec
+        var adhoc = try sess.exec("SELECT id, v FROM kv WHERE id >= 247 AND id <= 253 ORDER BY id LIMIT 10", &.{});
+        defer adhoc.deinit();
+        try std.testing.expectEqual(@as(usize, 5), adhoc.rows.items.len);
+        const exp_sub = [_]i64{ 247, 248, 249, 252, 253 };
+        for (exp_sub, 0..) |eid, i| {
+            try std.testing.expectEqual(eid, adhoc.rows.items[i][0].integer);
+        }
+
+        // Test NULL parameter -> 0 rows
+        const n_null = try q.queryRowsInto(&.{.null_val}, &slices);
+        try std.testing.expectEqual(@as(usize, 0), n_null);
+    }
+
+    // 2. Variable-length VARCHAR PK + varying payload lengths (ZFB3) across blocks + MemTable
+    {
+        var r = try sess.exec("CREATE TABLE vkv (k VARCHAR PRIMARY KEY, v VARCHAR NOT NULL)", &.{});
+        r.deinit();
+        const ins = try sess.prepare("INSERT INTO vkv VALUES (?, ?)");
+        defer ins.close();
+        try sess.begin(.{});
+        for (0..150) |i| {
+            var kb: [32]u8 = undefined;
+            var vb: [128]u8 = undefined;
+            const ks = try std.fmt.bufPrint(&kb, "key-{d:0>5}", .{i});
+            const fill_len = 4 + (i % 60);
+            @memset(vb[0..fill_len], 'a' + @as(u8, @intCast(i % 26)));
+            var ir = try ins.exec(&.{ .{ .text = ks }, .{ .text = vb[0..fill_len] } });
+            ir.deinit();
+        }
+        try sess.commit(.default);
+        try db.lsm.flush();
+
+        var up2 = try sess.exec("UPDATE vkv SET v = 'mem-override' WHERE k = 'key-00055'", &.{});
+        up2.deinit();
+        var d3 = try sess.exec("DELETE FROM vkv WHERE k = 'key-00056'", &.{});
+        d3.deinit();
+
+        const qv = try sess.prepare("SELECT k, v FROM vkv WHERE k > ? ORDER BY k LIMIT 10");
+        defer qv.close();
+
+        var vgrid: [10][2]Value = undefined;
+        var vslices: [10][]Value = undefined;
+        for (&vgrid, 0..) |*row, ri| {
+            row.* = .{ .null_val, .null_val };
+            vslices[ri] = row[0..2];
+        }
+
+        for (0..2) |_| {
+            const n = try qv.queryRowsBorrowed(&.{.{ .text = @constCast("key-00050") }}, &vslices);
+            try std.testing.expectEqual(@as(usize, 10), n);
+            try std.testing.expectEqualStrings("key-00051", vslices[0][0].text);
+            try std.testing.expectEqualStrings("key-00055", vslices[4][0].text);
+            try std.testing.expectEqualStrings("mem-override", vslices[4][1].text);
+            try std.testing.expectEqualStrings("key-00057", vslices[5][0].text); // 56 deleted!
+            try std.testing.expectEqualStrings("key-00061", vslices[9][0].text);
+        }
+    }
 }

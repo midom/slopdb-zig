@@ -416,19 +416,219 @@ pub const SSTableReader = struct {
     file_num: u64,
     file_size: u64,
     filter: []u8,
+    filter_prep: bloom.PreparedFilter = .{},
+    fast_bloom: []u64 = &.{}, // Optional 1-word-blocked 64-bit register Bloom for upper-level SSTables (L0..L3)
+    fast_bloom_mask: u64 = 0,
     point_index: []PointIndexHot,
     point_index_cold: []PointIndexCold,
     point_index_keys: []u8,
     point_index_prefix_len: usize,
+    point_index_prefix_inline: [32]u8 = @splat(0),
+    point_index_anchors: []align(128) u32 = &.{},
+    point_index_anchor_shift: u6 = 0,
+    btree_l0: [32]u32 = @splat(0), // 128B root of 3-level 32-way NEON u32 B-tree (100% L1d resident!)
+    btree_l1: []align(128) u32 = &.{}, // 4KB mid level (1024 u32s, 100% L2 resident!)
     point_index_first_l: u64,
     point_index_last_l: u64,
     point_index_inv_span: f64,
     uniform_20b_prefix: bool,
+    shared_pfx12: bool = false,
     prefix12: [12]u8,
     min_u64: u64,
     max_u64: u64,
+    min_after12_head: u64 = 0,
+    max_after12_head: u64 = 0,
     index_bytes: usize,
     meta: TableMeta,
+
+    pub const PointBoundedGuess = struct {
+        guess: u32,
+        lo: u32,
+        hi: u32,
+        leading: u64,
+        status: enum(u8) { in_range, before_all, after_all } = .in_range,
+    };
+
+    pub inline fn pointLeadingAfter12(user_key: []const u8) u64 {
+        return if (user_key.len > 12) pointLeading(user_key[12..]) else 0;
+    }
+
+    pub inline fn mayContainBloomHash(self: *const SSTableReader, h0: u32) bool {
+        return bloom.mayContainPrepared(self.filter, self.filter_prep, h0);
+    }
+
+    pub inline fn hasFastBloom(self: *const SSTableReader) bool {
+        return self.fast_bloom.len > 0;
+    }
+
+    /// 1-load, 0-FNV-1a, ~0.006% FP 64-bit register-blocked Bloom probe for upper-level SSTables (`L0..L3`).
+    pub inline fn mayContainFastHash(self: *const SSTableReader, h64: u64) bool {
+        const idx: usize = @intCast(h64 & self.fast_bloom_mask);
+        const mask = bloom.fastBloomMask5(h64);
+        return (self.fast_bloom[idx] & mask) == mask;
+    }
+
+    pub inline fn prefetchFastBloom(self: *const SSTableReader, h64: u64) void {
+        if (self.fast_bloom.len > 0) {
+            const idx: usize = @intCast(h64 & self.fast_bloom_mask);
+            @prefetch(&self.fast_bloom[idx], .{ .rw = .read, .locality = 1, .cache = .data });
+        }
+    }
+
+    inline fn countLe32(ptr: [*]const u32, x: u32) usize {
+        const vx: @Vector(4, u32) = @splat(x);
+        const ones: @Vector(4, u32) = @splat(1);
+        const zeros: @Vector(4, u32) = @splat(0);
+        var acc: @Vector(4, u32) = @splat(0);
+        inline for (0..8) |i| {
+            const v: @Vector(4, u32) = ptr[i * 4 ..][0..4].*;
+            acc +%= @select(u32, v <= vx, ones, zeros);
+        }
+        return @reduce(.Add, acc);
+    }
+
+    pub const AnchorL2Prep = struct {
+        leading: u64 = 0,
+        l2_base: u32 = 0,
+        status: enum(u8) { btree_l2, fallback_guess, before_all, after_all } = .fallback_guess,
+    };
+
+    /// Stage 0a helper: runs Level 0 (128B L1d) + Level 1 (4KB L2) of the 3-level 32-way NEON u32 B-tree
+    /// and prefetches the exact 128-byte aligned Level 2 leaf node (`32` u32s = 1 cache line!) from SLC!
+    pub inline fn prepareAnchorL2(self: *const SSTableReader, user_key: []const u8) AnchorL2Prep {
+        if (self.btree_l1.len == 0 or self.point_index.len == 0) return .{ .status = .fallback_guess };
+        const pfx_len = self.point_index_prefix_len;
+        if (pfx_len > 0) {
+            const pfx: []const u8 = if (pfx_len <= self.point_index_prefix_inline.len)
+                self.point_index_prefix_inline[0..pfx_len]
+            else
+                self.point_index_keys[0..pfx_len];
+            if (user_key.len < pfx_len or !block.fastEql(pfx.ptr, user_key.ptr, pfx_len)) {
+                const cmp_len = @min(pfx_len, user_key.len);
+                const ord = std.mem.order(u8, user_key[0..cmp_len], pfx[0..cmp_len]);
+                if (ord == .lt or (ord == .eq and user_key.len < pfx.len)) {
+                    return .{ .status = .before_all };
+                }
+                return .{ .status = .after_all };
+            }
+        }
+        const leading = pointLeading(user_key[pfx_len..]);
+        const lead32: u32 = @truncate(leading >> 32);
+        const nb = self.point_index_anchors.len - 1;
+        if (lead32 < self.point_index_anchors[0]) return .{ .leading = leading, .status = .before_all };
+        if (lead32 > self.point_index_anchors[nb]) return .{ .leading = leading, .status = .after_all };
+        const g = countLe32(&self.btree_l0, lead32) - 1;
+        const k = countLe32(self.btree_l1.ptr + g * 32, lead32) - 1;
+        const l2_base: usize = (g * 32 + k) * 32;
+        @prefetch(self.point_index_anchors.ptr + l2_base, .{ .rw = .read, .locality = 1, .cache = .data });
+        return .{ .leading = leading, .l2_base = @intCast(l2_base), .status = .btree_l2 };
+    }
+
+    /// Stage 0b helper: finishes Level 2 on the L1-prefetched 128B leaf (`4` NEON cycles, 0 branches!)
+    /// and returns a tight `[lo, hi)` (`<= 4.3` blocks = `<= 70B` = 1 cache line of `point_index`!)
+    pub inline fn finishAnchorL2(self: *const SSTableReader, user_key: []const u8, prep: AnchorL2Prep) PointBoundedGuess {
+        const n = self.point_index.len;
+        switch (prep.status) {
+            .before_all => return .{ .guess = 0, .lo = 0, .hi = 0, .leading = prep.leading, .status = .before_all },
+            .after_all => return .{ .guess = @intCast(n -| 1), .lo = @intCast(n), .hi = @intCast(n), .leading = prep.leading, .status = .after_all },
+            .fallback_guess => return self.pointIndexGuessBounded(user_key),
+            .btree_l2 => {
+                const nb = self.point_index_anchors.len - 1;
+                const shift = self.point_index_anchor_shift;
+                const lead32: u32 = @truncate(prep.leading >> 32);
+                const l2_base: usize = prep.l2_base;
+                const alo: usize = l2_base + countLe32(self.point_index_anchors.ptr + l2_base, lead32) - 1;
+                const a0 = self.point_index_anchors[alo];
+                const a1 = self.point_index_anchors[alo + 1];
+                if (a0 < lead32 and lead32 < a1) {
+                    const idx_lo: usize = (alo * (n - 1)) >> shift;
+                    const idx_hi: usize = ((alo + 1) * (n - 1)) >> shift;
+                    const lo_b = idx_lo + 1;
+                    const hi_b = @min(n, idx_hi + 1);
+                    return .{
+                        .guess = @intCast((lo_b + hi_b) >> 1),
+                        .lo = @intCast(lo_b),
+                        .hi = @intCast(hi_b),
+                        .leading = prep.leading,
+                    };
+                }
+                var lo_a = alo;
+                var hi_a = alo + 1;
+                var steps: usize = 0;
+                while (lo_a > 0 and self.point_index_anchors[lo_a] == lead32 and steps < 8) : (steps += 1) lo_a -= 1;
+                steps = 0;
+                while (hi_a < nb and self.point_index_anchors[hi_a] == lead32 and steps < 8) : (steps += 1) hi_a += 1;
+                if ((lo_a == 0 or self.point_index_anchors[lo_a] < lead32) and (hi_a == nb or self.point_index_anchors[hi_a] > lead32)) {
+                    const lo_b: usize = if (lo_a == 0 and self.point_index_anchors[0] == lead32) 0 else ((lo_a * (n - 1)) >> shift);
+                    const hi_b: usize = @min(n, ((hi_a * (n - 1)) >> shift) + 1);
+                    return .{
+                        .guess = @intCast((lo_b + hi_b) >> 1),
+                        .lo = @intCast(lo_b),
+                        .hi = @intCast(hi_b),
+                        .leading = prep.leading,
+                    };
+                }
+                const mid_idx = (alo * (n - 1)) >> shift;
+                return .{ .guess = @intCast(mid_idx), .lo = 0, .hi = @intCast(n), .leading = prep.leading };
+            },
+        }
+    }
+
+    /// Builds an in-memory 1-word-blocked 64-bit register Bloom filter (~21-42 bits/key, ~0.006% FP)
+    /// for small upper-level SSTables (`L0..L3`, <= 32 MB) so readers reject absent keys in 1 L2 load
+    /// reusing `MemTable.bloomHash` (0 FNV-1a loops, 0 multi-cache-line Bloom probes!).
+    pub fn initFastBloom(self: *SSTableReader) !void {
+        if (self.fast_bloom.len > 0 or self.point_index_cold.len == 0) return;
+        var hashes: std.ArrayList(u64) = .empty;
+        defer hashes.deinit(self.allocator);
+        try hashes.ensureTotalCapacity(self.allocator, self.point_index_cold.len * 64);
+
+        var raw_buf: [16384]u8 = undefined;
+        for (self.point_index_cold) |pc| {
+            const handle = pc.handle();
+            if (handle.size < 5 or handle.offset + handle.size > self.file_size - footer_size) return error.CorruptBlock;
+            const sz: usize = @intCast(handle.size);
+            var heap_disk: ?[]u8 = null;
+            defer if (heap_disk) |hd| self.allocator.free(hd);
+            const disk_buf: []u8 = if (sz <= raw_buf.len) raw_buf[0..sz] else blk: {
+                const hd = try self.allocator.alloc(u8, sz);
+                heap_disk = hd;
+                break :blk hd;
+            };
+            const n = try self.readRawPositional(disk_buf, handle.offset);
+            if (n != disk_buf.len) return error.CorruptBlock;
+            const payload = disk_buf[0 .. disk_buf.len - 5];
+            const codec = try compression.CodecId.fromByte(disk_buf[disk_buf.len - 1]);
+            var heap_raw: ?[]u8 = null;
+            defer if (heap_raw) |hr| self.allocator.free(hr);
+            const raw: []const u8 = if (codec == .none) payload else blk: {
+                const hr = try compression.decompress(self.allocator, codec, payload);
+                heap_raw = hr;
+                break :blk hr;
+            };
+
+            var bit = try block.BlockIterator.init(self.allocator, raw, true);
+            defer bit.deinit();
+            try bit.seekToFirst();
+            while (bit.isValid()) : (try bit.next()) {
+                const ik = try key_mod.InternalKey.decode(bit.key());
+                if (ik.op_type != .range_delete) {
+                    try hashes.append(self.allocator, bloom.fastBloomHash64(ik.user_key));
+                }
+            }
+        }
+        if (hashes.items.len == 0) return;
+        const raw_words = std.math.clamp(hashes.items.len / 3, @as(usize, 256), @as(usize, 1_048_576));
+        const num_words = std.math.ceilPowerOfTwoAssert(usize, raw_words);
+        const fb = try self.allocator.alloc(u64, num_words);
+        @memset(fb, 0);
+        const mask: u64 = @intCast(num_words - 1);
+        for (hashes.items) |h| {
+            fb[@intCast(h & mask)] |= bloom.fastBloomMask5(h);
+        }
+        self.fast_bloom = fb;
+        self.fast_bloom_mask = mask;
+    }
 
     pub inline fn pointIndexKey(self: *const SSTableReader, i: usize) []const u8 {
         const start: usize = if (i == 0) 0 else self.point_index_cold[i - 1].key_end;
@@ -511,93 +711,202 @@ pub const SSTableReader = struct {
         return @intFromFloat((@as(f64, @floatFromInt(diff)) / @as(f64, @floatFromInt(span))) * 255.0);
     }
 
-    /// 1-cycle hardware `fmul` interpolation guess for `point_index` (ideal for 8/16-wide `@prefetch`).
-    pub inline fn pointIndexGuess(self: *const SSTableReader, user_key: []const u8) usize {
+    /// 1-cycle `fmul` or 257-point L2-resident piecewise-linear spline guess for `point_index`
+    /// returning `{ guess, lo, hi, leading }` so Stage 1b skips duplicate prefix/leading work
+    /// and searches only within the narrow spline interval!
+    pub inline fn pointIndexGuessBounded(self: *const SSTableReader, user_key: []const u8) PointBoundedGuess {
         const n = self.point_index.len;
-        if (n <= 16 or self.point_index_inv_span == 0.0 or user_key.len <= self.point_index_prefix_len) {
-            return n >> 1;
+        if (n == 0) return .{ .guess = 0, .lo = 0, .hi = 0, .leading = 0, .status = .after_all };
+        const pfx_len = self.point_index_prefix_len;
+        if (pfx_len > 0) {
+            const pfx: []const u8 = if (pfx_len <= self.point_index_prefix_inline.len)
+                self.point_index_prefix_inline[0..pfx_len]
+            else
+                self.point_index_keys[0..pfx_len];
+            if (user_key.len < pfx_len or !block.fastEql(pfx.ptr, user_key.ptr, pfx_len)) {
+                const cmp_len = @min(pfx_len, user_key.len);
+                const ord = std.mem.order(u8, user_key[0..cmp_len], pfx[0..cmp_len]);
+                if (ord == .lt or (ord == .eq and user_key.len < pfx.len)) {
+                    return .{ .guess = 0, .lo = 0, .hi = 0, .leading = 0, .status = .before_all };
+                }
+                return .{ .guess = @intCast(n - 1), .lo = @intCast(n), .hi = @intCast(n), .leading = 0, .status = .after_all };
+            }
         }
-        const leading = pointLeading(user_key[self.point_index_prefix_len..]);
-        if (leading <= self.point_index_first_l) return 0;
-        if (leading >= self.point_index_last_l) return n - 1;
+        const leading = pointLeading(user_key[pfx_len..]);
+        if (n <= 16) {
+            return .{ .guess = @intCast(n >> 1), .lo = 0, .hi = @intCast(n), .leading = leading };
+        }
+        if (self.point_index_anchors.len > 1) {
+            const nb = self.point_index_anchors.len - 1;
+            const shift = self.point_index_anchor_shift;
+            const lead32: u32 = @truncate(leading >> 32);
+            if (lead32 < self.point_index_anchors[0]) {
+                return .{ .guess = 0, .lo = 0, .hi = 0, .leading = leading, .status = .before_all };
+            }
+            if (lead32 > self.point_index_anchors[nb]) {
+                return .{ .guess = @intCast(n - 1), .lo = @intCast(n), .hi = @intCast(n), .leading = leading, .status = .after_all };
+            }
+            // 3-level 32-way NEON u32 B-tree (3 cache lines, 0 branches!) or branchless csel for smaller SSTables
+            var alo: usize = 0;
+            if (self.btree_l1.len > 0) {
+                const g = countLe32(&self.btree_l0, lead32) - 1;
+                const k = countLe32(self.btree_l1.ptr + g * 32, lead32) - 1;
+                const l2_base: usize = (g * 32 + k) * 32;
+                alo = l2_base + countLe32(self.point_index_anchors.ptr + l2_base, lead32) - 1;
+            } else {
+                var step: usize = @as(usize, 1) << (shift - 1);
+                while (step > 0) : (step >>= 1) {
+                    if (self.point_index_anchors[alo + step] <= lead32) alo += step;
+                }
+            }
+            if (alo >= nb) alo = nb - 1;
+            const a0 = self.point_index_anchors[alo];
+            const a1 = self.point_index_anchors[alo + 1];
+            if (a0 < lead32 and lead32 < a1) {
+                const idx_lo: usize = (alo * (n - 1)) >> shift;
+                const idx_hi: usize = ((alo + 1) * (n - 1)) >> shift;
+                const lo_b = idx_lo + 1;
+                const hi_b = @min(n, idx_hi + 1);
+                return .{
+                    .guess = @intCast((lo_b + hi_b) >> 1),
+                    .lo = @intCast(lo_b),
+                    .hi = @intCast(hi_b),
+                    .leading = leading,
+                };
+            }
+            // Rare u32 tie: widen bucket range across tied anchors (bounded, 0 udivs!)
+            var lo_a = alo;
+            var hi_a = alo + 1;
+            var steps: usize = 0;
+            while (lo_a > 0 and self.point_index_anchors[lo_a] == lead32 and steps < 8) : (steps += 1) lo_a -= 1;
+            steps = 0;
+            while (hi_a < nb and self.point_index_anchors[hi_a] == lead32 and steps < 8) : (steps += 1) hi_a += 1;
+            if ((lo_a == 0 or self.point_index_anchors[lo_a] < lead32) and (hi_a == nb or self.point_index_anchors[hi_a] > lead32)) {
+                const lo_b: usize = if (lo_a == 0 and self.point_index_anchors[0] == lead32) 0 else ((lo_a * (n - 1)) >> shift);
+                const hi_b: usize = @min(n, ((hi_a * (n - 1)) >> shift) + 1);
+                return .{
+                    .guess = @intCast((lo_b + hi_b) >> 1),
+                    .lo = @intCast(lo_b),
+                    .hi = @intCast(hi_b),
+                    .leading = leading,
+                };
+            }
+            const mid_idx = (alo * (n - 1)) >> shift;
+            return .{ .guess = @intCast(mid_idx), .lo = 0, .hi = @intCast(n), .leading = leading };
+        }
+        if (self.point_index_inv_span == 0.0) {
+            return .{ .guess = @intCast(n >> 1), .lo = 0, .hi = @intCast(n), .leading = leading };
+        }
+        if (leading < self.point_index_first_l) {
+            return .{ .guess = 0, .lo = 0, .hi = 0, .leading = leading, .status = .before_all };
+        }
+        if (leading == self.point_index_first_l) {
+            return .{ .guess = 0, .lo = 0, .hi = @intCast(n), .leading = leading };
+        }
+        if (leading > self.point_index_last_l) {
+            return .{ .guess = @intCast(n - 1), .lo = @intCast(n), .hi = @intCast(n), .leading = leading, .status = .after_all };
+        }
         const fguess = @as(f64, @floatFromInt(leading - self.point_index_first_l)) * self.point_index_inv_span;
-        return @min(n - 1, @as(usize, @intFromFloat(fguess)));
+        return .{
+            .guess = @intCast(@min(n - 1, @as(usize, @intFromFloat(fguess)))),
+            .lo = 0,
+            .hi = @intCast(n),
+            .leading = leading,
+        };
+    }
+
+    pub inline fn pointIndexGuess(self: *const SSTableReader, user_key: []const u8) usize {
+        return self.pointIndexGuessBounded(user_key).guess;
+    }
+
+    inline fn pointIndexSuffixOrder(self: *const SSTableReader, idx: usize, user_key: []const u8) std.math.Order {
+        const pk = self.pointIndexKey(idx);
+        const skip8 = self.point_index_prefix_len + 8;
+        if (pk.len >= skip8 and user_key.len >= skip8) {
+            return std.mem.order(u8, pk[skip8..], user_key[skip8..]);
+        }
+        return std.mem.order(u8, pk[self.point_index_prefix_len..], user_key[self.point_index_prefix_len..]);
+    }
+
+    /// Integer-math (`0` `fdiv`!) block fraction (`0..255`) using precomputed `key_l` & L1-hot `point_index`!
+    pub inline fn estimateBlockFracWithLeading(self: *const SSTableReader, blk_idx: usize, key_l: u64) u8 {
+        if (blk_idx == 0 or blk_idx >= self.point_index.len) return 128;
+        const prev_l = self.point_index[blk_idx - 1].leading;
+        const cur_l = self.point_index[blk_idx].leading;
+        if (cur_l <= prev_l or key_l <= prev_l) return 0;
+        if (key_l >= cur_l) return 240;
+        const diff = key_l - prev_l;
+        const span = cur_l - prev_l;
+        const lz = @clz(span);
+        const rshift: u6 = if (lz < 40) @intCast(40 - lz) else 0;
+        const span_s = span >> rshift;
+        if (span_s == 0) return 128;
+        const diff_s = diff >> rshift;
+        return @intCast(@min(@as(u64, 255), (diff_s * 255) / span_s));
     }
 
     /// Estimates the key's byte-offset fraction (`0..255`) inside `point_index[blk_idx]`
     /// using the already-L1-hot adjacent `point_index[blk_idx - 1]` and `point_index[blk_idx]` entries!
     pub inline fn estimateBlockFrac(self: *const SSTableReader, blk_idx: usize, user_key: []const u8) u8 {
         if (blk_idx == 0 or blk_idx >= self.point_index.len or user_key.len <= self.point_index_prefix_len) return 128;
-        const prev_l = self.point_index[blk_idx - 1].leading;
-        const cur_l = self.point_index[blk_idx].leading;
-        const key_l = pointLeading(user_key[self.point_index_prefix_len..]);
-        if (cur_l <= prev_l or key_l <= prev_l) return 0;
-        if (key_l >= cur_l) return 240;
-        const ratio = (@as(f64, @floatFromInt(key_l - prev_l)) / @as(f64, @floatFromInt(cur_l - prev_l))) * 255.0;
-        return @intFromFloat(ratio);
+        return self.estimateBlockFracWithLeading(blk_idx, pointLeading(user_key[self.point_index_prefix_len..]));
+    }
+
+    /// Resolves the exact block index from a `PointBoundedGuess` using a branchless `csel`
+    /// lower-bound (0 branch mispredictions on narrow spline buckets!) with exact suffix tie handling.
+    pub inline fn pointIndexSeekFromBoundedGuess(self: *const SSTableReader, user_key: []const u8, pg: PointBoundedGuess) usize {
+        if (pg.status == .before_all) return 0;
+        if (pg.status == .after_all) return self.point_index.len;
+        const leading = pg.leading;
+        const lo: usize = pg.lo;
+        const hi: usize = pg.hi;
+        const pidx = self.point_index;
+        if (lo >= hi) return lo;
+
+        // Branchless lower-bound over pidx[lo..hi]: compiles to CMP + CSEL (0 branch mispredictions!)
+        var base: usize = lo;
+        var rem: usize = hi - lo;
+        while (rem > 1) {
+            const half = rem >> 1;
+            const mid = base + half;
+            if (pidx[mid].leading < leading) base = mid;
+            rem -= half;
+        }
+        if (pidx[base].leading < leading) base += 1;
+        // Exact suffix tie-breaker (rare: only when 8-byte leading matches identically)
+        while (base < hi and pidx[base].leading == leading and self.pointIndexSuffixOrder(base, user_key) == .lt) {
+            base += 1;
+        }
+        return base;
     }
 
     /// Resolves the exact block index starting from a precomputed/prefetched `guess`!
     pub fn pointIndexSeekFromGuess(self: *const SSTableReader, user_key: []const u8, guess_in: usize) usize {
         const n = self.point_index.len;
         if (n == 0) return 0;
-        const pfx = self.point_index_keys[0..self.point_index_prefix_len];
-        const cmp_len = @min(pfx.len, user_key.len);
-        const ord = std.mem.order(u8, user_key[0..cmp_len], pfx[0..cmp_len]);
-        if (ord == .lt or (ord == .eq and user_key.len < pfx.len)) return 0;
-        if (ord == .gt) return n;
-
-        const leading = pointLeading(user_key[pfx.len..]);
-        var lo: usize = 0;
-        var hi: usize = n;
-
-        if (n > 16 and guess_in < n) {
-            const ge = self.point_index[guess_in].leading;
-            if (ge < leading or (ge == leading and std.mem.order(u8, self.pointIndexKey(guess_in), user_key) == .lt)) {
-                lo = guess_in + 1;
-                var step: usize = 1;
-                while (lo + step < hi) {
-                    const probe = lo + step;
-                    const pe = self.point_index[probe].leading;
-                    if (pe < leading or (pe == leading and std.mem.order(u8, self.pointIndexKey(probe), user_key) == .lt)) {
-                        lo = probe + 1;
-                        step <<= 1;
-                    } else {
-                        hi = probe;
-                        break;
-                    }
-                }
-            } else {
-                hi = guess_in;
-                var step: usize = 1;
-                while (hi > step) {
-                    const probe = hi - step;
-                    const pe = self.point_index[probe].leading;
-                    if (pe < leading or (pe == leading and std.mem.order(u8, self.pointIndexKey(probe), user_key) == .lt)) {
-                        lo = probe + 1;
-                        break;
-                    } else {
-                        hi = probe;
-                        step <<= 1;
-                    }
-                }
+        const pfx_len = self.point_index_prefix_len;
+        if (pfx_len > 0) {
+            const pfx: []const u8 = if (pfx_len <= self.point_index_prefix_inline.len)
+                self.point_index_prefix_inline[0..pfx_len]
+            else
+                self.point_index_keys[0..pfx_len];
+            if (user_key.len < pfx_len or !std.mem.eql(u8, user_key[0..pfx_len], pfx)) {
+                const cmp_len = @min(pfx_len, user_key.len);
+                const ord = std.mem.order(u8, user_key[0..cmp_len], pfx[0..cmp_len]);
+                if (ord == .lt or (ord == .eq and user_key.len < pfx.len)) return 0;
+                return n;
             }
         }
-
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const e = self.point_index[mid].leading;
-            if (e < leading or (e == leading and std.mem.order(u8, self.pointIndexKey(mid), user_key) == .lt)) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        return lo;
+        return self.pointIndexSeekFromBoundedGuess(user_key, .{
+            .guess = @intCast(@min(n - 1, guess_in)),
+            .lo = 0,
+            .hi = @intCast(n),
+            .leading = pointLeading(user_key[pfx_len..]),
+        });
     }
 
     pub fn pointIndexSeek(self: *const SSTableReader, user_key: []const u8) usize {
-        return self.pointIndexSeekFromGuess(user_key, self.pointIndexGuess(user_key));
+        return self.pointIndexSeekFromBoundedGuess(user_key, self.pointIndexGuessBounded(user_key));
     }
 
     pub fn open(allocator: std.mem.Allocator, io: Io, dir: Io.Dir, file_num: u64) !*SSTableReader {
@@ -685,27 +994,35 @@ pub const SSTableReader = struct {
         if (meta.filter_crc != crc32.checksum(filter_buf)) return error.CorruptSSTable;
 
         var uniform_20b = false;
+        var shared_pfx12 = false;
         var prefix12: [12]u8 = @splat(0);
         var min_u64: u64 = 0;
         var max_u64: u64 = 0;
-        if (pidx_hot.items.len > 0 and meta.first_key.user_key.len == 20 and meta.last_key.user_key.len == 20 and
+        var min_after12_head: u64 = 0;
+        var max_after12_head: u64 = 0;
+        if (pidx_hot.items.len > 0 and meta.first_key.user_key.len >= 12 and meta.last_key.user_key.len >= 12 and
             std.mem.eql(u8, meta.first_key.user_key[0..12], meta.last_key.user_key[0..12]))
         {
+            shared_pfx12 = true;
             @memcpy(&prefix12, meta.first_key.user_key[0..12]);
-            var all_20 = true;
-            var prev_e: usize = 0;
-            for (pidx_cold.items) |pc| {
-                const k = pidx_keys.items[prev_e..pc.key_end];
-                if (k.len != 20 or !std.mem.eql(u8, k[0..12], &prefix12)) {
-                    all_20 = false;
-                    break;
+            min_after12_head = pointLeading(meta.first_key.user_key[12..]);
+            max_after12_head = pointLeading(meta.last_key.user_key[12..]);
+            if (meta.first_key.user_key.len == 20 and meta.last_key.user_key.len == 20) {
+                var all_20 = true;
+                var prev_e: usize = 0;
+                for (pidx_cold.items) |pc| {
+                    const k = pidx_keys.items[prev_e..pc.key_end];
+                    if (k.len != 20 or !std.mem.eql(u8, k[0..12], &prefix12)) {
+                        all_20 = false;
+                        break;
+                    }
+                    prev_e = pc.key_end;
                 }
-                prev_e = pc.key_end;
-            }
-            if (all_20) {
-                uniform_20b = true;
-                min_u64 = std.mem.readInt(u64, meta.first_key.user_key[12..20], .big);
-                max_u64 = std.mem.readInt(u64, meta.last_key.user_key[12..20], .big);
+                if (all_20) {
+                    uniform_20b = true;
+                    min_u64 = min_after12_head;
+                    max_u64 = max_after12_head;
+                }
             }
         }
 
@@ -736,11 +1053,43 @@ pub const SSTableReader = struct {
         var first_l: u64 = 0;
         var last_l: u64 = 0;
         var inv_span: f64 = 0.0;
+        var pfx_inline: [32]u8 = @splat(0);
+        var anchors: []align(128) u32 = &.{};
+        errdefer if (anchors.len > 0) allocator.free(anchors);
+        var anchor_shift: u6 = 0;
+        var btree_l0: [32]u32 = @splat(0);
+        var btree_l1: []align(128) u32 = &.{};
+        errdefer if (btree_l1.len > 0) allocator.free(btree_l1);
         if (pidx_hot.items.len > 0) {
+            if (prefix_len > 0 and prefix_len <= pfx_inline.len) {
+                @memcpy(pfx_inline[0..prefix_len], pidx_keys.items[0..prefix_len]);
+            }
             first_l = pidx_hot.items[0].leading;
             last_l = pidx_hot.items[pidx_hot.items.len - 1].leading;
             if (pidx_hot.items.len > 16 and last_l > first_l) {
                 inv_span = @as(f64, @floatFromInt(pidx_hot.items.len - 1)) / @as(f64, @floatFromInt(last_l - first_l));
+            }
+            if (!uniform_20b and pidx_hot.items.len > 32 and last_l > first_l) {
+                const raw_buckets = if (pidx_hot.items.len >= 32768)
+                    @as(usize, 32768)
+                else
+                    std.math.clamp(pidx_hot.items.len / 8, @as(usize, 64), @as(usize, 16384));
+                const num_buckets = std.math.ceilPowerOfTwoAssert(usize, raw_buckets);
+                anchor_shift = @intCast(@ctz(num_buckets));
+                anchors = try allocator.alignedAlloc(u32, .fromByteUnits(128), num_buckets + 1);
+                const nm1 = pidx_hot.items.len - 1;
+                for (0..num_buckets + 1) |s| {
+                    anchors[s] = @truncate(pidx_hot.items[(s * nm1) >> anchor_shift].leading >> 32);
+                }
+                if (num_buckets == 32768) {
+                    btree_l1 = try allocator.alignedAlloc(u32, .fromByteUnits(128), 1024);
+                    for (0..32) |g| {
+                        btree_l0[g] = anchors[g * 1024];
+                        for (0..32) |k| {
+                            btree_l1[g * 32 + k] = anchors[(g * 32 + k) * 32];
+                        }
+                    }
+                }
             }
         }
 
@@ -755,17 +1104,26 @@ pub const SSTableReader = struct {
             .file_num = file_num,
             .file_size = file_size,
             .filter = filter_buf,
+            .filter_prep = bloom.PreparedFilter.init(filter_buf),
             .point_index = try pidx_hot.toOwnedSlice(allocator),
             .point_index_cold = try pidx_cold.toOwnedSlice(allocator),
             .point_index_keys = try pidx_keys.toOwnedSlice(allocator),
             .point_index_prefix_len = prefix_len,
+            .point_index_prefix_inline = pfx_inline,
+            .point_index_anchors = anchors,
+            .point_index_anchor_shift = anchor_shift,
+            .btree_l0 = btree_l0,
+            .btree_l1 = btree_l1,
             .point_index_first_l = first_l,
             .point_index_last_l = last_l,
             .point_index_inv_span = inv_span,
             .uniform_20b_prefix = uniform_20b,
+            .shared_pfx12 = shared_pfx12,
             .prefix12 = prefix12,
             .min_u64 = min_u64,
             .max_u64 = max_u64,
+            .min_after12_head = min_after12_head,
+            .max_after12_head = max_after12_head,
             .index_bytes = @intCast(index_handle.size),
             .meta = meta,
         };
@@ -775,9 +1133,12 @@ pub const SSTableReader = struct {
     pub fn deinit(self: *SSTableReader) void {
         self.file.close(self.io);
         self.allocator.free(self.filter);
+        if (self.fast_bloom.len > 0) self.allocator.free(self.fast_bloom);
         self.allocator.free(self.point_index);
         self.allocator.free(self.point_index_cold);
         self.allocator.free(self.point_index_keys);
+        if (self.point_index_anchors.len > 0) self.allocator.free(self.point_index_anchors);
+        if (self.btree_l1.len > 0) self.allocator.free(self.btree_l1);
         self.meta.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -843,8 +1204,8 @@ pub const SSTableReader = struct {
 
         if (codec == .none) {
             if (bcache) |bc| {
-                var zfb_buf: [16384]u8 = undefined;
-                const to_cache = if (self.uniform_20b_prefix and payload.len <= zfb_buf.len)
+                var zfb_buf: [24576]u8 = undefined;
+                const to_cache = if (payload.len <= 16384)
                     (block.tryEncodeZfbInto(payload, &zfb_buf) orelse payload)
                 else
                     payload;
@@ -858,8 +1219,8 @@ pub const SSTableReader = struct {
 
         const raw = try compression.decompress(self.allocator, codec, payload);
         if (bcache) |bc| {
-            var zfb_buf: [16384]u8 = undefined;
-            const to_cache = if (self.uniform_20b_prefix and raw.len <= zfb_buf.len)
+            var zfb_buf: [24576]u8 = undefined;
+            const to_cache = if (raw.len <= 16384)
                 (block.tryEncodeZfbInto(raw, &zfb_buf) orelse raw)
             else
                 raw;

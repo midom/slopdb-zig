@@ -966,6 +966,342 @@ pub fn decodeRowProjectedReuse(
     }
 }
 
+/// Ultra-fast inline bump arena for zero-vtable, zero-churn projected `TEXT`/`BLOB` row decoding.
+/// Keeps old slabs alive across mid-query growth so earlier column slices in the same query never dangle.
+pub const FlatRowArena = struct {
+    backing: std.mem.Allocator,
+    buf: []u8 = &.{},
+    pos: usize = 0,
+    retired: std.ArrayList([]u8) = .empty,
+
+    pub fn init(backing: std.mem.Allocator) FlatRowArena {
+        return .{ .backing = backing };
+    }
+
+    pub fn deinit(self: *FlatRowArena) void {
+        for (self.retired.items) |old| self.backing.free(old);
+        self.retired.deinit(self.backing);
+        if (self.buf.len > 0) self.backing.free(self.buf);
+        self.* = .{ .backing = self.backing };
+    }
+
+    pub inline fn reset(self: *FlatRowArena) void {
+        self.pos = 0;
+        if (self.retired.items.len > 0) {
+            for (self.retired.items) |old| self.backing.free(old);
+            self.retired.clearRetainingCapacity();
+        }
+    }
+
+    pub inline fn fastCopy(dst: [*]u8, src: [*]const u8, len: usize) void {
+        if (len <= 64) {
+            if (len >= 16) {
+                if (len <= 32) {
+                    const v0: @Vector(16, u8) = src[0..16].*;
+                    const v1: @Vector(16, u8) = src[len - 16 ..][0..16].*;
+                    dst[0..16].* = v0;
+                    dst[len - 16 ..][0..16].* = v1;
+                    return;
+                }
+                const v0: @Vector(16, u8) = src[0..16].*;
+                const v1: @Vector(16, u8) = src[16..32].*;
+                const v2: @Vector(16, u8) = src[len - 32 ..][0..16].*;
+                const v3: @Vector(16, u8) = src[len - 16 ..][0..16].*;
+                dst[0..16].* = v0;
+                dst[16..32].* = v1;
+                dst[len - 32 ..][0..16].* = v2;
+                dst[len - 16 ..][0..16].* = v3;
+                return;
+            }
+            if (len >= 8) {
+                const v0 = std.mem.readInt(u64, src[0..8], .little);
+                const v1 = std.mem.readInt(u64, src[len - 8 ..][0..8], .little);
+                std.mem.writeInt(u64, dst[0..8], v0, .little);
+                std.mem.writeInt(u64, dst[len - 8 ..][0..8], v1, .little);
+                return;
+            }
+            if (len >= 4) {
+                const v0 = std.mem.readInt(u32, src[0..4], .little);
+                const v1 = std.mem.readInt(u32, src[len - 4 ..][0..4], .little);
+                std.mem.writeInt(u32, dst[0..4], v0, .little);
+                std.mem.writeInt(u32, dst[len - 4 ..][0..4], v1, .little);
+                return;
+            }
+            if (len > 0) {
+                dst[0] = src[0];
+                dst[len >> 1] = src[len >> 1];
+                dst[len - 1] = src[len - 1];
+            }
+            return;
+        }
+        @memcpy(dst[0..len], src[0..len]);
+    }
+
+    pub inline fn dupeBytes(self: *FlatRowArena, src: []const u8) ![]u8 {
+        if (src.len == 0) return &.{};
+        if (self.pos + src.len <= self.buf.len) {
+            const dst = self.buf[self.pos .. self.pos + src.len];
+            fastCopy(dst.ptr, src.ptr, src.len);
+            self.pos += src.len;
+            return dst;
+        }
+        return self.dupeSlow(src);
+    }
+
+    noinline fn dupeSlow(self: *FlatRowArena, src: []const u8) ![]u8 {
+        const next_cap = @max(@as(usize, 65536), @max(self.buf.len * 2, self.pos + src.len + 4096));
+        const new_buf = try self.backing.alloc(u8, next_cap);
+        if (self.buf.len > 0) {
+            self.retired.append(self.backing, self.buf) catch {
+                self.backing.free(new_buf);
+                return error.OutOfMemory;
+            };
+        }
+        self.buf = new_buf;
+        const dst = new_buf[0..src.len];
+        @memcpy(dst, src);
+        self.pos = src.len;
+        return dst;
+    }
+};
+
+inline fn decodeValueFlatArena(arena: *FlatRowArena, data: []const u8, slot: *Value) !usize {
+    if (data.len == 0) return error.CorruptRow;
+    const tag = data[0];
+    var pos: usize = 1;
+    return switch (tag) {
+        0 => blk: {
+            slot.* = .null_val;
+            break :blk pos;
+        },
+        1 => blk: {
+            if (pos + 8 > data.len) return error.CorruptRow;
+            slot.* = .{ .integer = std.mem.readInt(i64, data[pos..][0..8], .little) };
+            break :blk pos + 8;
+        },
+        2 => blk: {
+            if (pos + 8 > data.len) return error.CorruptRow;
+            slot.* = .{ .real = @bitCast(std.mem.readInt(u64, data[pos..][0..8], .little)) };
+            break :blk pos + 8;
+        },
+        3 => blk: {
+            var len: usize = undefined;
+            if (pos < data.len and data[pos] < 0x80) {
+                len = data[pos];
+                pos += 1;
+            } else {
+                const dl = varint.decode(data[pos..]) catch return error.CorruptRow;
+                pos += dl.bytes_read;
+                len = @intCast(dl.value);
+            }
+            if (pos + len > data.len) return error.CorruptRow;
+            slot.* = .{ .text = try arena.dupeBytes(data[pos .. pos + len]) };
+            break :blk pos + len;
+        },
+        4 => blk: {
+            var len: usize = undefined;
+            if (pos < data.len and data[pos] < 0x80) {
+                len = data[pos];
+                pos += 1;
+            } else {
+                const dl = varint.decode(data[pos..]) catch return error.CorruptRow;
+                pos += dl.bytes_read;
+                len = @intCast(dl.value);
+            }
+            if (pos + len > data.len) return error.CorruptRow;
+            slot.* = .{ .blob = try arena.dupeBytes(data[pos .. pos + len]) };
+            break :blk pos + len;
+        },
+        5 => blk: {
+            if (pos + 8 > data.len) return error.CorruptRow;
+            slot.* = .{ .unsigned = std.mem.readInt(u64, data[pos..][0..8], .little) };
+            break :blk pos + 8;
+        },
+        6 => blk: {
+            const dl = varint.decode(data[pos..]) catch return error.CorruptRow;
+            pos += dl.bytes_read;
+            const len: usize = @intCast(dl.value);
+            if (pos + len > data.len) return error.CorruptRow;
+            slot.* = .{ .decimal = try arena.dupeBytes(data[pos .. pos + len]) };
+            break :blk pos + len;
+        },
+        7 => blk: {
+            const dl = varint.decode(data[pos..]) catch return error.CorruptRow;
+            pos += dl.bytes_read;
+            const len: usize = @intCast(dl.value);
+            if (pos + len > data.len) return error.CorruptRow;
+            slot.* = .{ .json = try arena.dupeBytes(data[pos .. pos + len]) };
+            break :blk pos + len;
+        },
+        else => error.CorruptRow,
+    };
+}
+
+inline fn decodeValuePreCopied(row_copy: []u8, slot: *Value) !usize {
+    if (row_copy.len == 0) return error.CorruptRow;
+    const tag = row_copy[0];
+    var pos: usize = 1;
+    return switch (tag) {
+        0 => blk: {
+            slot.* = .null_val;
+            break :blk pos;
+        },
+        1 => blk: {
+            if (pos + 8 > row_copy.len) return error.CorruptRow;
+            slot.* = .{ .integer = std.mem.readInt(i64, row_copy[pos..][0..8], .little) };
+            break :blk pos + 8;
+        },
+        2 => blk: {
+            if (pos + 8 > row_copy.len) return error.CorruptRow;
+            slot.* = .{ .real = @bitCast(std.mem.readInt(u64, row_copy[pos..][0..8], .little)) };
+            break :blk pos + 8;
+        },
+        3 => blk: {
+            var len: usize = undefined;
+            if (pos < row_copy.len and row_copy[pos] < 0x80) {
+                len = row_copy[pos];
+                pos += 1;
+            } else {
+                const dl = varint.decode(row_copy[pos..]) catch return error.CorruptRow;
+                pos += dl.bytes_read;
+                len = @intCast(dl.value);
+            }
+            if (pos + len > row_copy.len) return error.CorruptRow;
+            slot.* = .{ .text = row_copy[pos .. pos + len] };
+            break :blk pos + len;
+        },
+        4 => blk: {
+            var len: usize = undefined;
+            if (pos < row_copy.len and row_copy[pos] < 0x80) {
+                len = row_copy[pos];
+                pos += 1;
+            } else {
+                const dl = varint.decode(row_copy[pos..]) catch return error.CorruptRow;
+                pos += dl.bytes_read;
+                len = @intCast(dl.value);
+            }
+            if (pos + len > row_copy.len) return error.CorruptRow;
+            slot.* = .{ .blob = row_copy[pos .. pos + len] };
+            break :blk pos + len;
+        },
+        5 => blk: {
+            if (pos + 8 > row_copy.len) return error.CorruptRow;
+            slot.* = .{ .unsigned = std.mem.readInt(u64, row_copy[pos..][0..8], .little) };
+            break :blk pos + 8;
+        },
+        6 => blk: {
+            const dl = varint.decode(row_copy[pos..]) catch return error.CorruptRow;
+            pos += dl.bytes_read;
+            const len: usize = @intCast(dl.value);
+            if (pos + len > row_copy.len) return error.CorruptRow;
+            slot.* = .{ .decimal = row_copy[pos .. pos + len] };
+            break :blk pos + len;
+        },
+        7 => blk: {
+            const dl = varint.decode(row_copy[pos..]) catch return error.CorruptRow;
+            pos += dl.bytes_read;
+            const len: usize = @intCast(dl.value);
+            if (pos + len > row_copy.len) return error.CorruptRow;
+            slot.* = .{ .json = row_copy[pos .. pos + len] };
+            break :blk pos + len;
+        },
+        else => error.CorruptRow,
+    };
+}
+
+/// Fast zero-vtable projected row decoder writing slices into a reusable `FlatRowArena`.
+/// For full/identity projections (or compact `<= 256B` rows), copies the entire row into
+/// `FlatRowArena` in ONE single vector `@memcpy` and slices every column directly (0 per-column `@memcpy`s!).
+pub fn decodeRowProjectedFlatArena(
+    arena: *FlatRowArena,
+    data: []const u8,
+    num_table_cols: usize,
+    proj_slots: []const usize,
+    out_row: []Value,
+) !void {
+    if (proj_slots.len == 2 and proj_slots[0] == 0 and proj_slots[1] == 1) {
+        if (data.len == 0) {
+            out_row[0] = .null_val;
+            out_row[1] = .null_val;
+            return;
+        }
+        const row_copy = try arena.dupeBytes(data);
+        var pos: usize = 0;
+        pos += try decodeValuePreCopied(row_copy[pos..], &out_row[0]);
+        if (pos < row_copy.len) {
+            _ = try decodeValuePreCopied(row_copy[pos..], &out_row[1]);
+        } else {
+            out_row[1] = .null_val;
+        }
+        return;
+    }
+    var is_identity = true;
+    for (proj_slots, 0..) |s, i| {
+        if (s != i) {
+            is_identity = false;
+            break;
+        }
+    }
+    if (is_identity) {
+        if (proj_slots.len == num_table_cols or data.len <= 256) {
+            const row_copy = try arena.dupeBytes(data);
+            var pos: usize = 0;
+            var col: usize = 0;
+            while (col < proj_slots.len) : (col += 1) {
+                if (pos < row_copy.len) {
+                    pos += try decodeValuePreCopied(row_copy[pos..], &out_row[col]);
+                } else {
+                    out_row[col] = .null_val;
+                }
+            }
+            return;
+        }
+        var pos: usize = 0;
+        var col: usize = 0;
+        while (col < proj_slots.len) : (col += 1) {
+            if (pos < data.len) {
+                pos += try decodeValueFlatArena(arena, data[pos..], &out_row[col]);
+            } else {
+                out_row[col] = .null_val;
+            }
+        }
+        return;
+    }
+
+    var col_offs: [128]usize = undefined;
+    if (num_table_cols <= col_offs.len) {
+        var pos: usize = 0;
+        var col: usize = 0;
+        while (col < num_table_cols) : (col += 1) {
+            col_offs[col] = pos;
+            if (pos < data.len) {
+                pos += try skipEncodedValue(data[pos..]);
+            }
+        }
+        for (proj_slots, 0..) |slot, oi| {
+            if (slot < num_table_cols and col_offs[slot] < data.len) {
+                _ = try decodeValueFlatArena(arena, data[col_offs[slot]..], &out_row[oi]);
+            } else {
+                out_row[oi] = .null_val;
+            }
+        }
+        return;
+    }
+
+    for (proj_slots, 0..) |_, oi| out_row[oi] = .null_val;
+    var pos: usize = 0;
+    var col: usize = 0;
+    while (col < num_table_cols and pos < data.len) : (col += 1) {
+        const next_pos = pos + try skipEncodedValue(data[pos..]);
+        for (proj_slots, 0..) |slot, oi| {
+            if (slot == col) {
+                _ = try decodeValueFlatArena(arena, data[pos..], &out_row[oi]);
+            }
+        }
+        pos = next_pos;
+    }
+}
+
 pub fn freeRow(allocator: std.mem.Allocator, row: []Value) void {
     for (row) |*v| v.deinit(allocator);
     allocator.free(row);
@@ -976,6 +1312,12 @@ pub fn freeRow(allocator: std.mem.Allocator, row: []Value) void {
 // ============================================================================
 
 fn appendEscaped00(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+    if (std.mem.indexOfScalar(u8, bytes, 0x00) == null) {
+        try out.ensureUnusedCapacity(allocator, bytes.len + 2);
+        out.appendSliceAssumeCapacity(bytes);
+        out.appendSliceAssumeCapacity(&[_]u8{ 0x00, 0x00 });
+        return;
+    }
     for (bytes) |b| {
         if (b == 0x00) {
             try out.appendSlice(allocator, &[_]u8{ 0x00, 0xff });
@@ -1052,9 +1394,19 @@ pub fn appendClusteredValue(out: *std.ArrayList(u8), allocator: std.mem.Allocato
         },
         .text => |s| {
             try out.append(allocator, 0x03);
-            const k = try coll.key(allocator, s);
-            defer allocator.free(k);
-            try appendEscaped00(out, allocator, k);
+            if (coll == .binary) {
+                try appendEscaped00(out, allocator, s);
+            } else if (coll == .utf8mb4_bin) {
+                var trimmed = s;
+                while (trimmed.len > 0 and trimmed[trimmed.len - 1] == ' ') {
+                    trimmed = trimmed[0 .. trimmed.len - 1];
+                }
+                try appendEscaped00(out, allocator, trimmed);
+            } else {
+                const k = try coll.key(allocator, s);
+                defer allocator.free(k);
+                try appendEscaped00(out, allocator, k);
+            }
         },
         .blob => |b| {
             try out.append(allocator, 0x04);
