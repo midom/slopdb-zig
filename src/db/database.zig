@@ -893,6 +893,32 @@ pub const Session = struct {
                             );
                         }
                     },
+                    .covering_index_range_limit => |*cirl| {
+                        if (self.overlay.writes.items.len == 0) {
+                            return prepared_plan.execCoveringIndexRangeLimitPlan(
+                                self.allocator,
+                                cirl,
+                                self.db.lsm,
+                                snap,
+                                params,
+                                self.dialect,
+                                self.reader_slot,
+                            );
+                        }
+                    },
+                    .covering_index_in => |*cii| {
+                        if (self.overlay.writes.items.len == 0) {
+                            return prepared_plan.execCoveringIndexInPlan(
+                                self.allocator,
+                                cii,
+                                self.db.lsm,
+                                snap,
+                                params,
+                                self.dialect,
+                                self.reader_slot,
+                            );
+                        }
+                    },
                     .insert_plan => |*ip| {
                         if (implicit_tx and !self.db.opts.replica and self.db.replication == null and !ip.temporary and self.overlay.writes.items.len == 0) {
                             const r = try prepared_plan.execInsertPlanDirect(
@@ -1453,6 +1479,28 @@ pub const PreparedStmt = struct {
                         sess.dialect,
                         sess.reader_slot,
                     );
+                } else if (self.plan == .covering_index_range_limit and sess.overlay.writes.items.len == 0) {
+                    defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                    return prepared_plan.execCoveringIndexRangeLimitPlan(
+                        self.allocator,
+                        &self.plan.covering_index_range_limit,
+                        sess.db.lsm,
+                        snap,
+                        params,
+                        sess.dialect,
+                        sess.reader_slot,
+                    );
+                } else if (self.plan == .covering_index_in and sess.overlay.writes.items.len == 0) {
+                    defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                    return prepared_plan.execCoveringIndexInPlan(
+                        self.allocator,
+                        &self.plan.covering_index_in,
+                        sess.db.lsm,
+                        snap,
+                        params,
+                        sess.dialect,
+                        sess.reader_slot,
+                    );
                 }
                 sess.db.exitCatalogRead(sess.reader_slot, used_slot);
             } else if (params.len > 0 and !sess.db.opts.replica and (self.parsed.stmt == .insert or self.parsed.stmt == .update or self.parsed.stmt == .delete)) {
@@ -1766,6 +1814,32 @@ pub const PreparedStmt = struct {
                     sess.reader_slot,
                     out_rows,
                 );
+            } else if (self.plan == .covering_index_range_limit and sess.overlay.writes.items.len == 0) {
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                return prepared_plan.execCoveringIndexRangeLimitIntoArena(
+                    self.allocator,
+                    &self.query_arena,
+                    &self.plan.covering_index_range_limit,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    sess.reader_slot,
+                    out_rows,
+                );
+            } else if (self.plan == .covering_index_in and sess.overlay.writes.items.len == 0) {
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                return prepared_plan.execCoveringIndexInIntoArena(
+                    self.allocator,
+                    &self.query_arena,
+                    &self.plan.covering_index_in,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    sess.reader_slot,
+                    out_rows,
+                );
             }
             sess.db.exitCatalogRead(sess.reader_slot, used_slot);
         }
@@ -1827,6 +1901,30 @@ pub const PreparedStmt = struct {
                 return prepared_plan.execRangeLimitSelectInto(
                     self.allocator,
                     &self.plan.range_limit_select,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    sess.reader_slot,
+                    out_rows,
+                );
+            } else if (self.plan == .covering_index_range_limit and sess.overlay.writes.items.len == 0) {
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                return prepared_plan.execCoveringIndexRangeLimitInto(
+                    self.allocator,
+                    &self.plan.covering_index_range_limit,
+                    sess.db.lsm,
+                    snap,
+                    params,
+                    sess.dialect,
+                    sess.reader_slot,
+                    out_rows,
+                );
+            } else if (self.plan == .covering_index_in and sess.overlay.writes.items.len == 0) {
+                defer sess.db.exitCatalogRead(sess.reader_slot, used_slot);
+                return prepared_plan.execCoveringIndexInInto(
+                    self.allocator,
+                    &self.plan.covering_index_in,
                     sess.db.lsm,
                     snap,
                     params,
@@ -2557,6 +2655,88 @@ test "range-limit fast path across int64 ZFB1, ZFB2, varchar ZFB3, tombstones, a
             try std.testing.expectEqualStrings("mem-override", vslices[4][1].text);
             try std.testing.expectEqualStrings("key-00057", vslices[5][0].text); // 56 deleted!
             try std.testing.expectEqualStrings("key-00061", vslices[9][0].text);
+        }
+    }
+
+    // 3. Covering secondary index (b, a) range-limit under live `UPDATE SET b = ? WHERE a = ?`
+    //    plus regression check for IN (...) keys above bottom-level max_u64
+    {
+        var r1 = try sess.exec("CREATE TABLE sec_t (a BIGINT PRIMARY KEY, b BIGINT NOT NULL)", &.{});
+        r1.deinit();
+        var r2 = try sess.exec("CREATE INDEX idx_ba ON sec_t (b, a)", &.{});
+        r2.deinit();
+        const ins = try sess.prepare("INSERT INTO sec_t VALUES (?, ?)");
+        defer ins.close();
+        try sess.begin(.{});
+        for (1..101) |i| {
+            const a: i64 = @intCast(i);
+            const b: i64 = a * 10;
+            var ir = try ins.exec(&.{ .{ .integer = a }, .{ .integer = b } });
+            ir.deinit();
+        }
+        try sess.commit(.default);
+        try db.lsm.flush();
+
+        // Update b on a=5 from 50 -> 5000 (atomically deletes (50, 5) and inserts (5000, 5) in idx_ba!)
+        var up = try sess.exec("UPDATE sec_t SET b = 5000 WHERE a = 5", &.{});
+        up.deinit();
+
+        const qs = try sess.prepare("SELECT b, a FROM sec_t WHERE b > ? ORDER BY b, a LIMIT 5");
+        defer qs.close();
+        var grid: [5][2]Value = undefined;
+        var slices: [5][]Value = undefined;
+        for (&grid, 0..) |*row, ri| {
+            row.* = .{ .null_val, .null_val };
+            slices[ri] = row[0..2];
+        }
+        for (0..2) |_| {
+            const n = try qs.queryRowsInto(&.{.{ .integer = 30 }}, &slices);
+            try std.testing.expectEqual(@as(usize, 5), n);
+            // b=40 (a=4), b=60 (a=6, since a=5 moved to b=5000!), b=70, b=80, b=90
+            try std.testing.expectEqual(@as(i64, 40), slices[0][0].integer);
+            try std.testing.expectEqual(@as(i64, 4), slices[0][1].integer);
+            try std.testing.expectEqual(@as(i64, 60), slices[1][0].integer);
+            try std.testing.expectEqual(@as(i64, 6), slices[1][1].integer);
+            try std.testing.expectEqual(@as(i64, 90), slices[4][0].integer);
+        }
+
+        // Regression test: IN (...) containing a missing key > L5.max_u64 followed by a live MemTable key > L5.max_u64
+        var ins_hi = try sess.exec("INSERT INTO sec_t VALUES (999999, 9999990)", &.{});
+        ins_hi.deinit();
+        const qin = try sess.prepare("SELECT a, b FROM sec_t WHERE a IN (?, ?, ?)");
+        defer qin.close();
+        var in_res = try qin.exec(&.{ .{ .integer = 10 }, .{ .integer = 500000 }, .{ .integer = 999999 } });
+        defer in_res.deinit();
+        try std.testing.expectEqual(@as(usize, 2), in_res.rows.items.len);
+
+        // 4. Covering secondary index IN (...) with tombstone suppression + duplicate non-unique b + dedup params
+        var up2 = try sess.exec("UPDATE sec_t SET b = 60 WHERE a = 7", &.{});
+        up2.deinit();
+        const qsec_in = try sess.prepare("SELECT b, a FROM sec_t WHERE b IN (?, ?, ?, ?, ?)");
+        defer qsec_in.close();
+        var sec_grid: [8][2]Value = undefined;
+        var sec_slices: [8][]Value = undefined;
+        for (&sec_grid, 0..) |*row, ri| {
+            row.* = .{ .null_val, .null_val };
+            sec_slices[ri] = row[0..2];
+        }
+        // b=50 tombstoned (a=5->5000), b=60 has 2 rows (a=6 in SST, a=7 in MemTable), b=5000 in MemTable, b=77777 missing
+        for (0..2) |pass| {
+            if (pass == 1) try db.lsm.flush(); // pass 1 verifies L0 tombstone-ZFB3 + prefix_bloom!
+            const sn = try qsec_in.queryRowsInto(&.{
+                .{ .integer = 60 },
+                .{ .integer = 50 },
+                .{ .integer = 5000 },
+                .{ .integer = 60 },
+                .{ .integer = 77777 },
+            }, &sec_slices);
+            try std.testing.expectEqual(@as(usize, 3), sn);
+            try std.testing.expectEqual(@as(i64, 60), sec_slices[0][0].integer);
+            try std.testing.expectEqual(@as(i64, 6), sec_slices[0][1].integer);
+            try std.testing.expectEqual(@as(i64, 60), sec_slices[1][0].integer);
+            try std.testing.expectEqual(@as(i64, 7), sec_slices[1][1].integer);
+            try std.testing.expectEqual(@as(i64, 5000), sec_slices[2][0].integer);
+            try std.testing.expectEqual(@as(i64, 5), sec_slices[2][1].integer);
         }
     }
 }

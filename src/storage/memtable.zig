@@ -240,6 +240,11 @@ pub const MemTable = struct {
         const h = memBloomHash(key);
         const idx: usize = @intCast(h & (mem_bloom_words - 1));
         _ = self.bloom_words[idx].fetchOr(memBloomMask(h), .release);
+        if (@import("bloom.zig").extractIndexCol0Prefix(key)) |pfx| {
+            const ph = memBloomHash(pfx);
+            const pidx: usize = @intCast(ph & (mem_bloom_words - 1));
+            _ = self.bloom_words[pidx].fetchOr(memBloomMask(ph), .release);
+        }
     }
 
     pub inline fn mayContainPrehashed(self: *const MemTable, h: u64) bool {
@@ -910,6 +915,69 @@ pub const MemTable = struct {
                 return;
             };
             self.landOnVisible(cur.nextAt(0), cur.userKey());
+        }
+
+        /// Monotonic forward seek reusing a `ReadFinger` across sorted ascending target keys.
+        /// Caller must hold `LSMTree` reader slot (pinning `ChunkedArena`) and ensure `!mem.is_hash`.
+        pub fn seekForwardWithFinger(
+            self: *RangeCursor,
+            mem: *const MemTable,
+            lower: []const u8,
+            finger: *ReadFinger,
+        ) void {
+            if (self.valid) {
+                const cur_uk = self.node.?.userKey();
+                if (std.mem.order(u8, cur_uk, lower) != .lt) return;
+                // Quick 1-step check before climbing skiplist finger
+                if (self.node.?.nextAt(0)) |n1| {
+                    if (std.mem.order(u8, n1.userKey(), lower) != .lt) {
+                        self.landOnVisible(n1, null);
+                        return;
+                    }
+                }
+            }
+            if (mem.entry_count.load(.acquire) == 0 or mem.is_hash or self.snap == 0) {
+                self.node = null;
+                self.valid = false;
+                return;
+            }
+            if (mem.tail_node.load(.acquire)) |tail0| {
+                if (tail0 != mem.head and std.mem.order(u8, lower, tail0.userKey()) == .gt) {
+                    self.node = null;
+                    self.valid = false;
+                    return;
+                }
+            }
+            const target = key_mod.InternalKey{
+                .user_key = lower,
+                .seq = self.snap,
+                .op_type = .value,
+            };
+            const cur_h = mem.cur_height.load(.acquire);
+            var x: *SkipNode = mem.head;
+            var start_lvl: usize = cur_h;
+            if (finger.valid and (finger.prev[0] == mem.head or std.mem.order(u8, finger.prev[0].userKey(), lower) == .lt)) {
+                var climb: usize = 0;
+                while (climb + 1 < cur_h) {
+                    const nxt = finger.prev[climb].nextAt(climb);
+                    if (nxt == null or std.mem.order(u8, nxt.?.userKey(), lower) != .lt) break;
+                    climb += 1;
+                }
+                x = finger.prev[climb];
+                start_lvl = climb + 1;
+            }
+            var lvl: usize = start_lvl;
+            while (lvl > 0) {
+                lvl -= 1;
+                while (x.nextAt(lvl)) |nxt| {
+                    if (key_mod.InternalKey.compare(nxt.internalKey(), target) == .lt) {
+                        x = nxt;
+                    } else break;
+                }
+                finger.prev[lvl] = x;
+            }
+            finger.valid = true;
+            self.landOnVisible(x.nextAt(0), null);
         }
     };
 

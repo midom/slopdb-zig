@@ -419,6 +419,9 @@ pub const SSTableReader = struct {
     filter_prep: bloom.PreparedFilter = .{},
     fast_bloom: []u64 = &.{}, // Optional 1-word-blocked 64-bit register Bloom for upper-level SSTables (L0..L3)
     fast_bloom_mask: u64 = 0,
+    prefix_bloom: []u64 = &.{}, // Optional secondary-index col0 prefix Bloom for upper-level SSTables (L0..L3)
+    prefix_bloom_mask: u64 = 0,
+    has_prefix_bloom: bool = false,
     point_index: []PointIndexHot,
     point_index_cold: []PointIndexCold,
     point_index_keys: []u8,
@@ -472,6 +475,24 @@ pub const SSTableReader = struct {
         if (self.fast_bloom.len > 0) {
             const idx: usize = @intCast(h64 & self.fast_bloom_mask);
             @prefetch(&self.fast_bloom[idx], .{ .rw = .read, .locality = 1, .cache = .data });
+        }
+    }
+
+    pub inline fn hasPrefixFastBloom(self: *const SSTableReader) bool {
+        return self.has_prefix_bloom;
+    }
+
+    pub inline fn mayContainPrefixFastBloom(self: *const SSTableReader, h64: u64) bool {
+        if (self.prefix_bloom.len == 0) return false;
+        const idx: usize = @intCast(h64 & self.prefix_bloom_mask);
+        const mask = bloom.fastBloomMask5(h64);
+        return (self.prefix_bloom[idx] & mask) == mask;
+    }
+
+    pub inline fn prefetchPrefixFastBloom(self: *const SSTableReader, h64: u64) void {
+        if (self.prefix_bloom.len > 0) {
+            const idx: usize = @intCast(h64 & self.prefix_bloom_mask);
+            @prefetch(&self.prefix_bloom[idx], .{ .rw = .read, .locality = 1, .cache = .data });
         }
     }
 
@@ -578,10 +599,12 @@ pub const SSTableReader = struct {
     /// for small upper-level SSTables (`L0..L3`, <= 32 MB) so readers reject absent keys in 1 L2 load
     /// reusing `MemTable.bloomHash` (0 FNV-1a loops, 0 multi-cache-line Bloom probes!).
     pub fn initFastBloom(self: *SSTableReader) !void {
-        if (self.fast_bloom.len > 0 or self.point_index_cold.len == 0) return;
+        if (self.fast_bloom.len > 0 or self.has_prefix_bloom or self.point_index_cold.len == 0) return;
         var hashes: std.ArrayList(u64) = .empty;
         defer hashes.deinit(self.allocator);
         try hashes.ensureTotalCapacity(self.allocator, self.point_index_cold.len * 64);
+        var pfx_hashes: std.ArrayList(u64) = .empty;
+        defer pfx_hashes.deinit(self.allocator);
 
         var raw_buf: [16384]u8 = undefined;
         for (self.point_index_cold) |pc| {
@@ -614,20 +637,37 @@ pub const SSTableReader = struct {
                 const ik = try key_mod.InternalKey.decode(bit.key());
                 if (ik.op_type != .range_delete) {
                     try hashes.append(self.allocator, bloom.fastBloomHash64(ik.user_key));
+                    if (bloom.extractIndexCol0Prefix(ik.user_key)) |ep| {
+                        try pfx_hashes.append(self.allocator, bloom.fastBloomHash64(ep));
+                    }
                 }
             }
         }
-        if (hashes.items.len == 0) return;
-        const raw_words = std.math.clamp(hashes.items.len / 3, @as(usize, 256), @as(usize, 1_048_576));
-        const num_words = std.math.ceilPowerOfTwoAssert(usize, raw_words);
-        const fb = try self.allocator.alloc(u64, num_words);
-        @memset(fb, 0);
-        const mask: u64 = @intCast(num_words - 1);
-        for (hashes.items) |h| {
-            fb[@intCast(h & mask)] |= bloom.fastBloomMask5(h);
+        if (hashes.items.len > 0) {
+            const raw_words = std.math.clamp(hashes.items.len / 3, @as(usize, 256), @as(usize, 1_048_576));
+            const num_words = std.math.ceilPowerOfTwoAssert(usize, raw_words);
+            const fb = try self.allocator.alloc(u64, num_words);
+            @memset(fb, 0);
+            const mask: u64 = @intCast(num_words - 1);
+            for (hashes.items) |h| {
+                fb[@intCast(h & mask)] |= bloom.fastBloomMask5(h);
+            }
+            self.fast_bloom = fb;
+            self.fast_bloom_mask = mask;
         }
-        self.fast_bloom = fb;
-        self.fast_bloom_mask = mask;
+        if (pfx_hashes.items.len > 0) {
+            const raw_pwords = std.math.clamp(pfx_hashes.items.len / 3, @as(usize, 256), @as(usize, 1_048_576));
+            const num_pwords = std.math.ceilPowerOfTwoAssert(usize, raw_pwords);
+            const pb = try self.allocator.alloc(u64, num_pwords);
+            @memset(pb, 0);
+            const pmask: u64 = @intCast(num_pwords - 1);
+            for (pfx_hashes.items) |h| {
+                pb[@intCast(h & pmask)] |= bloom.fastBloomMask5(h);
+            }
+            self.prefix_bloom = pb;
+            self.prefix_bloom_mask = pmask;
+        }
+        self.has_prefix_bloom = true;
     }
 
     pub inline fn pointIndexKey(self: *const SSTableReader, i: usize) []const u8 {
@@ -1134,6 +1174,7 @@ pub const SSTableReader = struct {
         self.file.close(self.io);
         self.allocator.free(self.filter);
         if (self.fast_bloom.len > 0) self.allocator.free(self.fast_bloom);
+        if (self.prefix_bloom.len > 0) self.allocator.free(self.prefix_bloom);
         self.allocator.free(self.point_index);
         self.allocator.free(self.point_index_cold);
         self.allocator.free(self.point_index_keys);

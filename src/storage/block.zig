@@ -19,6 +19,9 @@ pub const restart_interval: usize = 16;
 pub const zfb_header_size: usize = 32;
 pub const zfb_magic = [4]u8{ 0xFF, 'Z', 'F', 'B' };
 pub const zfb_flag_mixed_seq: u32 = 1;
+pub const zfb_flag_has_deletes: u32 = 2; // ZFB3 only: per-entry seqs carry bit 63 = is_delete
+pub const zfb_seq_mask: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+pub const zfb_delete_bit: u64 = @as(u64, 1) << 63;
 
 /// Compact in-memory variable-length value cached block format (`ZFB2`) for 20-byte integer PKs
 /// with arbitrary variable-length values (`VARCHAR`, `TEXT`, `BLOB`, etc.) and uniform or mixed seqs!
@@ -137,6 +140,7 @@ pub fn tryEncodeZfb3Into(raw_block: []const u8, out_buf: []u8) ?[]const u8 {
         val_pos: u32,
         val_len: u16,
         seq: u64,
+        is_delete: bool,
     };
     var metas: [512]VarMeta = undefined;
     var uk_arena: [16384]u8 = undefined;
@@ -149,6 +153,7 @@ pub fn tryEncodeZfb3Into(raw_block: []const u8, out_buf: []u8) ?[]const u8 {
     var first_seq: u64 = 0;
     var max_seq: u64 = 0;
     var mixed_seq = false;
+    var has_deletes = false;
     var total_val_bytes: usize = 0;
 
     while (pos < limit) {
@@ -187,8 +192,14 @@ pub fn tryEncodeZfb3Into(raw_block: []const u8, out_buf: []u8) ?[]const u8 {
         if (uk_arena_pos + uk_len > uk_arena.len) return null;
         const trailer = std.mem.readInt(u64, key_buf[uk_len..new_len][0..8], .little);
         const op_raw: u8 = @truncate(trailer & 0xff);
-        if (op_raw != @intFromEnum(key_mod.OpType.value)) return null;
+        const is_del = (op_raw == @intFromEnum(key_mod.OpType.delete));
+        if (op_raw != @intFromEnum(key_mod.OpType.value) and !is_del) return null;
         const seq = trailer >> 8;
+        if (seq >= zfb_delete_bit) return null;
+        if (is_del) {
+            has_deletes = true;
+            mixed_seq = true;
+        }
         const cur_uk = key_buf[0..uk_len];
 
         if (count == 0) {
@@ -207,11 +218,12 @@ pub fn tryEncodeZfb3Into(raw_block: []const u8, out_buf: []u8) ?[]const u8 {
             .uk_off = @intCast(uk_arena_pos),
             .uk_len = @intCast(uk_len),
             .val_pos = @intCast(vpos),
-            .val_len = @intCast(vlen),
+            .val_len = if (is_del) 0 else @intCast(vlen),
             .seq = seq,
+            .is_delete = is_del,
         };
         uk_arena_pos += uk_len;
-        total_val_bytes += vlen;
+        if (!is_del) total_val_bytes += vlen;
         count += 1;
     }
     if (count == 0) return null;
@@ -249,7 +261,7 @@ pub fn tryEncodeZfb3Into(raw_block: []const u8, out_buf: []u8) ?[]const u8 {
     @memset(out_buf[0..payload_off], 0);
     @memcpy(out_buf[0..4], &zfb3_magic);
     std.mem.writeInt(u16, out_buf[4..6], @intCast(count), .little);
-    out_buf[6] = if (mixed_seq) @as(u8, zfb_flag_mixed_seq) else 0;
+    out_buf[6] = (if (mixed_seq) @as(u8, zfb_flag_mixed_seq) else 0) | (if (has_deletes) @as(u8, zfb_flag_has_deletes) else 0);
     out_buf[7] = @intCast(pfx_len);
     std.mem.writeInt(u16, out_buf[8..10], @intCast(dir_off), .little);
     std.mem.writeInt(u16, out_buf[10..12], @intCast(seqs_off), .little);
@@ -304,7 +316,8 @@ pub fn tryEncodeZfb3Into(raw_block: []const u8, out_buf: []u8) ?[]const u8 {
     if (mixed_seq) {
         var spos = seqs_off + 8;
         for (metas[0..count]) |m| {
-            std.mem.writeInt(u64, out_buf[spos..][0..8], m.seq, .little);
+            const word = m.seq | (if (m.is_delete) zfb_delete_bit else 0);
+            std.mem.writeInt(u64, out_buf[spos..][0..8], word, .little);
             spos += 8;
         }
     }
@@ -376,7 +389,9 @@ pub fn tryEncodeZfbInto(raw_block: []const u8, out_buf: []u8) ?[]const u8 {
 
         const trailer = std.mem.readInt(u64, key_buf[20..28], .little);
         const op_raw: u8 = @truncate(trailer & 0xff);
-        if (op_raw != @intFromEnum(key_mod.OpType.value)) return null;
+        if (op_raw != @intFromEnum(key_mod.OpType.value)) {
+            return if (op_raw == @intFromEnum(key_mod.OpType.delete)) tryEncodeZfb3Into(raw_block, out_buf) else null;
+        }
         const seq = trailer >> 8;
         const ku64 = std.mem.readInt(u64, key_buf[12..20], .big);
 
@@ -829,6 +844,7 @@ pub inline fn finishZfb3Probe(
 ) BlockPointResult {
     const seqs_off: usize = sp.seqs_off;
     const mixed = (sp.flags & zfb_flag_mixed_seq) != 0;
+    const has_del = (sp.flags & zfb_flag_has_deletes) != 0;
     const data = base_ptr[0 .. seqs_off + 8 + (if (mixed) count * 8 else 0)];
     const target_sfx = user_key[sp.pfx_len..];
     const nb: usize = (count + 7) >> 3;
@@ -844,16 +860,18 @@ pub inline fn finishZfb3Probe(
         const m: usize = @min(@as(usize, 8), count - b_start);
         switch (searchZfb3MicroBucket(data, boff, b_start, m, sp.target_head, target_sfx)) {
             .found => |match_res| {
-                if (snap_covers_all and !need_exact_seq) {
+                if (snap_covers_all and !need_exact_seq and !has_del) {
                     return .{ .found = .{ .seq = 0, .deleted = false, .value = match_res.value } };
                 }
                 const max_seq = std.mem.readInt(u64, data[seqs_off..][0..8], .little);
-                const eseq = if (!mixed or (!need_exact_seq and max_seq <= snapshot))
+                const raw_seq = if (!mixed or (!need_exact_seq and !has_del and max_seq <= snapshot))
                     max_seq
                 else
                     std.mem.readInt(u64, data[seqs_off + 8 + match_res.idx * 8 ..][0..8], .little);
+                const eseq = raw_seq & zfb_seq_mask;
+                const is_del = (raw_seq & zfb_delete_bit) != 0;
                 if (eseq <= snapshot) {
-                    return .{ .found = .{ .seq = eseq, .deleted = false, .value = match_res.value } };
+                    return .{ .found = .{ .seq = eseq, .deleted = is_del, .value = if (is_del) &.{} else match_res.value } };
                 }
                 return .not_found;
             },
@@ -897,6 +915,7 @@ pub const ZfbBlockCursor = struct {
     seqs_off: u16 = 0, // zfb2 / zfb3
     pfx_len: u8 = 0, // zfb3 only
     mixed_seq: bool = false,
+    has_deletes: bool = false,
     all_visible: bool = false,
     max_seq: u64 = 0,
     snap: u64 = 0,
@@ -912,6 +931,7 @@ pub const ZfbBlockCursor = struct {
     // Materialized current entry view
     cur_u64: u64 = 0, // zfb1/zfb2
     cur_seq: u64 = 0,
+    cur_deleted: bool = false,
     cur_val: []const u8 = &.{},
     key_len: u16 = 0,
     key_buf: [320]u8 = undefined,
@@ -949,7 +969,8 @@ pub const ZfbBlockCursor = struct {
         c.max_seq = std.mem.readInt(u64, hdr[8..16], .little);
         const flags = std.mem.readInt(u32, hdr[28..32], .little);
         c.mixed_seq = (flags & zfb_flag_mixed_seq) != 0;
-        c.all_visible = (c.max_seq <= snap);
+        c.has_deletes = (flags & zfb_flag_has_deletes) != 0;
+        c.all_visible = (!c.has_deletes and c.max_seq <= snap);
         if (!c.all_visible and !c.mixed_seq) return c;
         @memcpy(c.key_buf[0..12], hdr[16..28]);
         c.key_len = 20;
@@ -1017,7 +1038,8 @@ pub const ZfbBlockCursor = struct {
         const flags: u32 = std.mem.readInt(u16, base_ptr[6..8], .little);
         c.seqs_off = @intCast(std.mem.readInt(u32, base_ptr[28..32], .little));
         c.mixed_seq = (flags & zfb_flag_mixed_seq) != 0;
-        c.all_visible = (c.max_seq <= snap);
+        c.has_deletes = (flags & zfb_flag_has_deletes) != 0;
+        c.all_visible = (!c.has_deletes and c.max_seq <= snap);
         if (!c.all_visible and !c.mixed_seq) return c;
         @memcpy(c.key_buf[0..12], base_ptr[16..28]);
         c.key_len = 20;
@@ -1088,7 +1110,8 @@ pub const ZfbBlockCursor = struct {
         c.seqs_off = std.mem.readInt(u16, base_ptr[10..12], .little);
         c.max_seq = std.mem.readInt(u64, base_ptr[c.seqs_off..][0..8], .little);
         c.mixed_seq = (flags & zfb_flag_mixed_seq) != 0;
-        c.all_visible = (c.max_seq <= snap);
+        c.has_deletes = (flags & zfb_flag_has_deletes) != 0;
+        c.all_visible = (!c.has_deletes and c.max_seq <= snap);
         if (!c.all_visible and !c.mixed_seq) return c;
         if (c.pfx_len > 0) @memcpy(c.key_buf[0..c.pfx_len], base_ptr[zfb3_pfx_offset .. zfb3_pfx_offset + c.pfx_len]);
 
@@ -1276,10 +1299,12 @@ pub const ZfbBlockCursor = struct {
             const e_sfx_len: usize = @intCast((self.z3_sfx_vec >> @intCast(j * 8)) & 0xFF);
             const tail_len: usize = if (e_sfx_len > 8) e_sfx_len - 8 else 0;
             const entry_idx = b_base + j;
-            const eseq = if (self.mixed_seq)
+            const raw_seq = if (self.mixed_seq)
                 std.mem.readInt(u64, self.base_ptr[@as(usize, self.seqs_off) + 8 + entry_idx * 8 ..][0..8], .little)
             else
                 self.max_seq;
+            const eseq = raw_seq & zfb_seq_mask;
+            const is_del = (raw_seq & zfb_delete_bit) != 0;
             if (self.all_visible or eseq <= self.snap) {
                 self.idx = @intCast(entry_idx);
                 const eh = std.mem.readInt(u64, self.base_ptr[@as(usize, self.z3_boff) + j * 8 ..][0..8], .little);
@@ -1295,8 +1320,9 @@ pub const ZfbBlockCursor = struct {
                 self.key_len = @intCast(pfx_len + e_sfx_len);
                 const start_rel: usize = if (j == 0) 0 else std.mem.readInt(u16, self.base_ptr[rel_ends_off + (j - 1) * 2 ..][0..2], .little);
                 const end_rel: usize = std.mem.readInt(u16, self.base_ptr[rel_ends_off + j * 2 ..][0..2], .little);
-                self.cur_val = self.base_ptr[@as(usize, self.z3_vals_off) + start_rel .. @as(usize, self.z3_vals_off) + end_rel];
+                self.cur_val = if (is_del) &.{} else self.base_ptr[@as(usize, self.z3_vals_off) + start_rel .. @as(usize, self.z3_vals_off) + end_rel];
                 self.cur_seq = eseq;
+                self.cur_deleted = is_del;
                 self.valid = true;
                 return true;
             }
@@ -1315,6 +1341,10 @@ pub const ZfbBlockCursor = struct {
             if (self.loadZfb3CurrentInBucket()) return;
         }
         self.enterZfb3Bucket(@as(usize, self.z3_bucket) + 1);
+    }
+
+    pub inline fn opType(self: *const ZfbBlockCursor) key_mod.OpType {
+        return if (self.cur_deleted) .delete else .value;
     }
 
     pub inline fn advance(self: *ZfbBlockCursor) void {
@@ -1656,12 +1686,14 @@ pub const BlockIterator = struct {
                         tail_pos += tail_len;
                     }
 
-                    const eseq = if (mixed) std.mem.readInt(u64, self.data[seqs_off + 8 + i * 8 ..][0..8], .little) else max_seq;
-                    const tag: u64 = (eseq << 8) | @as(u64, @intFromEnum(key_mod.OpType.value));
+                    const raw_seq = if (mixed) std.mem.readInt(u64, self.data[seqs_off + 8 + i * 8 ..][0..8], .little) else max_seq;
+                    const eseq = raw_seq & zfb_seq_mask;
+                    const op_t: key_mod.OpType = if ((raw_seq & zfb_delete_bit) != 0) .delete else .value;
+                    const tag: u64 = (eseq << 8) | @as(u64, @intFromEnum(op_t));
                     std.mem.writeInt(u64, key_buf[uk_len .. uk_len + 8][0..8], tag, .little);
                     self.entries.appendAssumeCapacity(.{
                         .key = key_buf,
-                        .value = self.data[vals_off + start_rel .. vals_off + end_rel],
+                        .value = if (op_t == .delete) &.{} else self.data[vals_off + start_rel .. vals_off + end_rel],
                     });
                 }
             }
@@ -2487,5 +2519,61 @@ test "mixed-seq ZFB1 and variable-length ZFB2 MVCC visibility and iterator" {
             const gap_res = lookupZfb3Direct(zfb3.ptr, count, dir_off, miss_gap, 9999, false, 0);
             try std.testing.expect(if (i + 1 < 90) gap_res == .passed else gap_res == .not_found);
         }
+    }
+
+    // 5. Tombstone-capable ZFB3 (mixed .value + .delete entries, e.g. secondary-index L0/L1/L2 blocks!)
+    {
+        var b = BlockBuilder.init(gpa);
+        defer b.deinit();
+        var ik_buf: [64]u8 = undefined;
+        for (0..40) |i| {
+            const seq: u64 = 500 + i;
+            const is_del = (i % 2 == 1);
+            const uk = try std.fmt.bufPrint(ik_buf[0..48], "\x02\xffsecidx01:\x01k{d:0>6}", .{i});
+            const ulen = uk.len;
+            const op: key_mod.OpType = if (is_del) .delete else .value;
+            std.mem.writeInt(u64, ik_buf[ulen .. ulen + 8][0..8], (seq << 8) | @as(u64, @intFromEnum(op)), .little);
+            try b.add(ik_buf[0 .. ulen + 8], if (is_del) "" else "v");
+        }
+        const raw = try b.finishRaw();
+        var buf: [16384]u8 = undefined;
+        const zfb3 = tryEncodeZfbInto(raw, &buf).?;
+        try std.testing.expect(isZfb3Block(zfb3));
+        try std.testing.expect((zfb3[6] & zfb_flag_has_deletes) != 0);
+        const count: usize = std.mem.readInt(u16, zfb3[4..6], .little);
+        const dir_off: usize = std.mem.readInt(u16, zfb3[8..10], .little);
+
+        for (0..40) |i| {
+            const seq: u64 = 500 + i;
+            const uk = try std.fmt.bufPrint(&ik_buf, "\x02\xffsecidx01:\x01k{d:0>6}", .{i});
+            const hit = lookupZfb3Direct(zfb3.ptr, count, dir_off, uk, seq, true, 0);
+            try std.testing.expect(hit == .found);
+            try std.testing.expectEqual(seq, hit.found.seq);
+            try std.testing.expectEqual(i % 2 == 1, hit.found.deleted);
+            if (i % 2 == 0) try std.testing.expectEqualStrings("v", hit.found.value);
+        }
+
+        var cur = ZfbBlockCursor.initZfb3(zfb3.ptr, count, dir_off, 1000, null, true);
+        var seen: usize = 0;
+        while (cur.valid) : (cur.advance()) {
+            try std.testing.expectEqual(if (seen % 2 == 1) key_mod.OpType.delete else key_mod.OpType.value, cur.opType());
+            try std.testing.expectEqual(@as(u64, 500 + seen), cur.seq());
+            seen += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 40), seen);
+
+        var it_raw = try BlockIterator.init(gpa, raw, true);
+        defer it_raw.deinit();
+        var it_z3 = try BlockIterator.init(gpa, zfb3, true);
+        defer it_z3.deinit();
+        try it_raw.seekToFirst();
+        try it_z3.seekToFirst();
+        while (it_raw.isValid()) : (try it_raw.next()) {
+            try std.testing.expect(it_z3.isValid());
+            try std.testing.expectEqualSlices(u8, it_raw.key(), it_z3.key());
+            try std.testing.expectEqualSlices(u8, it_raw.value(), it_z3.value());
+            try it_z3.next();
+        }
+        try std.testing.expect(!it_z3.isValid());
     }
 }

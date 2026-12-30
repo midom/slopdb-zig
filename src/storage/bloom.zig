@@ -4,6 +4,31 @@ const fnv_offset32: u32 = 2166136261;
 const fnv_prime32: u32 = 16777619;
 const bloom_rotated_delta: u8 = 0x80;
 
+/// Extracts `[index_prefix:11B][clustered_col0]` from any secondary-index key
+/// (`0x02 0xFF <8B id> ':' <col0>...` or temp `0x03 0xFF <8B id> ':' <col0>...`),
+/// returning `null` for non-index keys. Handles all SQL clustered encodings
+/// (NULL, INTEGER, REAL, UNSIGNED, TEXT, BLOB, DECIMAL, JSON).
+pub inline fn extractIndexCol0Prefix(user_key: []const u8) ?[]const u8 {
+    if (user_key.len < 12) return null;
+    if ((user_key[0] != 0x02 and user_key[0] != 0x03) or user_key[1] != 0xFF or user_key[10] != ':') return null;
+    switch (user_key[11]) {
+        0x00 => return user_key[0..12],
+        0x01, 0x02, 0x05 => return if (user_key.len >= 20) user_key[0..20] else null,
+        0x03, 0x04, 0x06, 0x07 => {
+            var pos: usize = 12;
+            while (pos < user_key.len) : (pos += 1) {
+                if (user_key[pos] == 0x00) {
+                    if (pos + 1 >= user_key.len) return null;
+                    if (user_key[pos + 1] == 0x00) return user_key[0 .. pos + 2];
+                    pos += 1; // skip escaped 0x00 0xFF
+                }
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
 /// Fast 64-bit hash shared by MemTable's 1-word blocked Bloom and upper-level SSTable `fast_bloom`
 /// (computed ONCE per key and reused across MemTable, imm, L0, L1, L2, L3 — 0 FNV-1a byte loops!).
 pub inline fn fastBloomHash64(key: []const u8) u64 {

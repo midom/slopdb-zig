@@ -212,10 +212,62 @@ pub const RangeLimitSelectPlan = struct {
     }
 };
 
+pub const CoveringIndexRangeLimitPlan = struct {
+    table_name: []u8,
+    index_prefix: [11]u8,
+    index_range_end: [11]u8,
+    num_idx_cols: usize,
+    col0_type_spec: value_mod.TypeSpec,
+    col0_collation: collation_mod.Collation,
+    fast_2int_idx: bool, // true when num_idx_cols == 2 and both index columns are non-bool integer
+    lower_source: RangeBoundSource = .none,
+    lower_inclusive: bool = true,
+    upper_source: RangeBoundSource = .none,
+    upper_inclusive: bool = false,
+    limit_source: RangeLimitSource,
+    proj_idx_positions: []usize, // maps each projected output col -> index column position 0..num_idx_cols-1
+    proj_names: [][]u8,
+    proj_specs: []value_mod.TypeSpec,
+
+    pub fn deinit(self: *CoveringIndexRangeLimitPlan, allocator: std.mem.Allocator) void {
+        allocator.free(self.table_name);
+        self.lower_source.deinit(allocator);
+        self.upper_source.deinit(allocator);
+        allocator.free(self.proj_idx_positions);
+        for (self.proj_names) |n| allocator.free(n);
+        allocator.free(self.proj_names);
+        allocator.free(self.proj_specs);
+    }
+};
+
+pub const CoveringIndexInPlan = struct {
+    table_name: []u8,
+    index_prefix: [11]u8,
+    num_idx_cols: usize,
+    col0_type_spec: value_mod.TypeSpec,
+    col0_collation: collation_mod.Collation,
+    fast_2int_idx: bool,
+    param_indices: []usize, // 0-based parameter indices for WHERE col0 IN (?, ?, ...)
+    proj_idx_positions: []usize,
+    proj_names: [][]u8,
+    proj_specs: []value_mod.TypeSpec,
+
+    pub fn deinit(self: *CoveringIndexInPlan, allocator: std.mem.Allocator) void {
+        allocator.free(self.table_name);
+        allocator.free(self.param_indices);
+        allocator.free(self.proj_idx_positions);
+        for (self.proj_names) |n| allocator.free(n);
+        allocator.free(self.proj_names);
+        allocator.free(self.proj_specs);
+    }
+};
+
 pub const CompiledPlan = union(enum) {
     point_select: PointSelectPlan,
     point_in_select: PointInSelectPlan,
     range_limit_select: RangeLimitSelectPlan,
+    covering_index_range_limit: CoveringIndexRangeLimitPlan,
+    covering_index_in: CoveringIndexInPlan,
     insert_plan: InsertPlan,
     update_pk: UpdatePkPlan,
     delete_pk: DeletePkPlan,
@@ -226,6 +278,8 @@ pub const CompiledPlan = union(enum) {
             .point_select => |*ps| ps.deinit(allocator),
             .point_in_select => |*pis| pis.deinit(allocator),
             .range_limit_select => |*rls| rls.deinit(allocator),
+            .covering_index_range_limit => |*cirl| cirl.deinit(allocator),
+            .covering_index_in => |*cii| cii.deinit(allocator),
             .insert_plan => |*ip| ip.deinit(allocator),
             .update_pk => |*up| up.deinit(allocator),
             .delete_pk => |*dp| dp.deinit(allocator),
@@ -285,7 +339,10 @@ pub fn compilePlan(
         }
         if (param_idx_opt == null) return .none;
     } else {
-        if (wh.in_list.expr.* != .column_ref or !std.ascii.eqlIgnoreCase(wh.in_list.expr.column_ref.column, pk_name)) return .none;
+        if (wh.in_list.expr.* != .column_ref) return .none;
+        if (!std.ascii.eqlIgnoreCase(wh.in_list.expr.column_ref.column, pk_name)) {
+            return compileCoveringIndexInPlan(allocator, &sel, catalog, tbl, canon, wh.in_list.expr.column_ref.column, wh.in_list.values);
+        }
         try in_params.ensureTotalCapacity(allocator, wh.in_list.values.len);
         for (wh.in_list.values) |ve| {
             if (ve.* != .param or ve.param.index == 0) {
@@ -440,23 +497,26 @@ fn compileRangeLimitSelectPlan(
     catalog: *const Catalog,
     current_schema: []const u8,
 ) !CompiledPlan {
-    if (sel.order_by.len != 1 or sel.order_by[0].desc or sel.limit == null) return .none;
+    if (sel.order_by.len == 0 or sel.limit == null) return .none;
+    for (sel.order_by) |ob| if (ob.desc) return .none;
     const fr = sel.from orelse return .none;
     if (fr.* != .table) return .none;
 
     const canon = try Catalog.canonicalName(allocator, fr.table.schema, fr.table.name, current_schema);
     defer allocator.free(canon);
     const tbl = catalog.getTable(canon) orelse return .none;
-    if (tbl.pk_columns.items.len != 1) return .none;
+
+    const pk_matches = (sel.order_by.len == 1 and tbl.pk_columns.items.len == 1 and
+        sel.order_by[0].expr.* == .column_ref and
+        std.ascii.eqlIgnoreCase(sel.order_by[0].expr.column_ref.column, tbl.pk_columns.items[0]));
+    if (!pk_matches) {
+        return compileCoveringIndexRangeLimitPlan(allocator, sel, catalog, tbl, canon);
+    }
 
     const pk_name = tbl.pk_columns.items[0];
     const pk_idx = tbl.findColumnIndex(pk_name) orelse return .none;
     const pk_spec = tbl.columns.items[pk_idx].type_spec;
     if (!isRangeSafePkType(pk_spec.col_type) or pk_spec.logical_type == .boolean) return .none;
-
-    if (sel.order_by[0].expr.* != .column_ref or !std.ascii.eqlIgnoreCase(sel.order_by[0].expr.column_ref.column, pk_name)) {
-        return .none;
-    }
 
     const lim_expr = sel.limit.?;
     const lim_src: RangeLimitSource = switch (lim_expr.*) {
@@ -555,6 +615,325 @@ fn compileRangeLimitSelectPlan(
         .proj_names = try names.toOwnedSlice(allocator),
         .proj_specs = try specs.toOwnedSlice(allocator),
     } };
+}
+
+fn compileCoveringIndexRangeLimitPlan(
+    allocator: std.mem.Allocator,
+    sel: *const ast.SelectStmt,
+    catalog: *const Catalog,
+    tbl: *const TableInfo,
+    canon: []const u8,
+) !CompiledPlan {
+    const lim_expr = sel.limit.?;
+    const lim_src: RangeLimitSource = switch (lim_expr.*) {
+        .int_lit => |v| if (v >= 0) .{ .constant = @intCast(v) } else return .none,
+        .param => |p| if (p.index > 0) .{ .param = p.index - 1 } else return .none,
+        else => return .none,
+    };
+
+    var iit = catalog.indexes.valueIterator();
+    while (iit.next()) |idx| {
+        if (idx.state != .ready or idx.fulltext or idx.columns.items.len == 0) continue;
+        if (!std.ascii.eqlIgnoreCase(idx.table_name, tbl.name)) continue;
+        var has_prefix = false;
+        for (idx.prefix_lens.items) |pl| if (pl != 0) {
+            has_prefix = true;
+            break;
+        };
+        if (has_prefix) continue;
+
+        // ORDER BY must match a prefix of idx.columns (all ASC)
+        if (sel.order_by.len > idx.columns.items.len) continue;
+        var ob_ok = true;
+        for (sel.order_by, 0..) |ob, oi| {
+            if (ob.desc or ob.expr.* != .column_ref or !std.ascii.eqlIgnoreCase(ob.expr.column_ref.column, idx.columns.items[oi])) {
+                ob_ok = false;
+                break;
+            }
+        }
+        if (!ob_ok) continue;
+
+        // All index columns must have exact decodable clustered encoding
+        const c0_name = idx.columns.items[0];
+        const c0_tidx = tbl.findColumnIndex(c0_name) orelse continue;
+        const c0_spec = tbl.columns.items[c0_tidx].type_spec;
+        if (!isRangeSafePkType(c0_spec.col_type) or c0_spec.logical_type == .boolean) continue;
+
+        var all_decodable = true;
+        var all_int = (idx.columns.items.len == 2);
+        for (idx.columns.items) |ic_name| {
+            const ci = tbl.findColumnIndex(ic_name) orelse {
+                all_decodable = false;
+                break;
+            };
+            const sp = tbl.columns.items[ci].type_spec;
+            const coll = tbl.columns.items[ci].effectiveCollation(tbl.default_collation, catalog.collation);
+            const ok_dec = (sp.col_type == .integer or sp.col_type == .unsigned or sp.col_type == .real or sp.col_type == .blob or (sp.col_type == .text and coll == .binary));
+            if (!ok_dec or sp.logical_type == .boolean) {
+                all_decodable = false;
+                break;
+            }
+            if (sp.col_type != .integer) all_int = false;
+        }
+        if (!all_decodable) continue;
+
+        // Parse optional WHERE bounds on idx.columns[0]
+        var lower_src: RangeBoundSource = .none;
+        errdefer lower_src.deinit(allocator);
+        var lower_incl: bool = true;
+        var upper_src: RangeBoundSource = .none;
+        errdefer upper_src.deinit(allocator);
+        var upper_incl: bool = false;
+
+        if (sel.where) |wh| {
+            var wh_ok = false;
+            if (wh.* == .binary and wh.binary.op == .and_op) {
+                wh_ok = (try extractRangeBoundPred(allocator, wh.binary.left, c0_name, &lower_src, &lower_incl, &upper_src, &upper_incl)) and
+                    (try extractRangeBoundPred(allocator, wh.binary.right, c0_name, &lower_src, &lower_incl, &upper_src, &upper_incl));
+            } else {
+                wh_ok = try extractRangeBoundPred(allocator, wh, c0_name, &lower_src, &lower_incl, &upper_src, &upper_incl);
+            }
+            if (!wh_ok) {
+                lower_src.deinit(allocator);
+                upper_src.deinit(allocator);
+                continue;
+            }
+        }
+
+        // Every projected column must be present in idx.columns
+        var positions: std.ArrayList(usize) = .empty;
+        errdefer positions.deinit(allocator);
+        var names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+        }
+        var specs: std.ArrayList(value_mod.TypeSpec) = .empty;
+        errdefer specs.deinit(allocator);
+
+        var proj_ok = true;
+        for (sel.columns) |item| {
+            switch (item) {
+                .star, .qualified_star => {
+                    for (tbl.columns.items) |c| {
+                        var found_pos: ?usize = null;
+                        for (idx.columns.items, 0..) |ic, ip| {
+                            if (std.ascii.eqlIgnoreCase(c.name, ic)) {
+                                found_pos = ip;
+                                break;
+                            }
+                        }
+                        if (found_pos) |fp| {
+                            try positions.append(allocator, fp);
+                            try names.append(allocator, try allocator.dupe(u8, c.name));
+                            try specs.append(allocator, c.type_spec);
+                        } else {
+                            proj_ok = false;
+                            break;
+                        }
+                    }
+                    if (!proj_ok) break;
+                },
+                .expr => |ex| {
+                    if (ex.expr.* != .column_ref) {
+                        proj_ok = false;
+                        break;
+                    }
+                    const cname = ex.expr.column_ref.column;
+                    const tci = tbl.findColumnIndex(cname) orelse {
+                        proj_ok = false;
+                        break;
+                    };
+                    var found_pos: ?usize = null;
+                    for (idx.columns.items, 0..) |ic, ip| {
+                        if (std.ascii.eqlIgnoreCase(cname, ic)) {
+                            found_pos = ip;
+                            break;
+                        }
+                    }
+                    if (found_pos) |fp| {
+                        try positions.append(allocator, fp);
+                        try names.append(allocator, try allocator.dupe(u8, ex.alias orelse tbl.columns.items[tci].name));
+                        try specs.append(allocator, tbl.columns.items[tci].type_spec);
+                    } else {
+                        proj_ok = false;
+                        break;
+                    }
+                },
+            }
+        }
+        if (!proj_ok) {
+            lower_src.deinit(allocator);
+            upper_src.deinit(allocator);
+            positions.deinit(allocator);
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+            specs.deinit(allocator);
+            continue;
+        }
+
+        return .{ .covering_index_range_limit = .{
+            .table_name = try allocator.dupe(u8, canon),
+            .index_prefix = idx.indexPrefix(),
+            .index_range_end = idx.indexRangeEnd(),
+            .num_idx_cols = idx.columns.items.len,
+            .col0_type_spec = c0_spec,
+            .col0_collation = tbl.columns.items[c0_tidx].effectiveCollation(tbl.default_collation, catalog.collation),
+            .fast_2int_idx = all_int,
+            .lower_source = lower_src,
+            .lower_inclusive = lower_incl,
+            .upper_source = upper_src,
+            .upper_inclusive = upper_incl,
+            .limit_source = lim_src,
+            .proj_idx_positions = try positions.toOwnedSlice(allocator),
+            .proj_names = try names.toOwnedSlice(allocator),
+            .proj_specs = try specs.toOwnedSlice(allocator),
+        } };
+    }
+    return .none;
+}
+
+fn compileCoveringIndexInPlan(
+    allocator: std.mem.Allocator,
+    sel: *const ast.SelectStmt,
+    catalog: *const Catalog,
+    tbl: *const TableInfo,
+    canon: []const u8,
+    col_name: []const u8,
+    in_values: []const *const ast.Expr,
+) !CompiledPlan {
+    var param_indices: std.ArrayList(usize) = .empty;
+    errdefer param_indices.deinit(allocator);
+    try param_indices.ensureTotalCapacity(allocator, in_values.len);
+    for (in_values) |ve| {
+        if (ve.* != .param or ve.param.index == 0) {
+            param_indices.deinit(allocator);
+            return .none;
+        }
+        param_indices.appendAssumeCapacity(ve.param.index - 1);
+    }
+
+    var iit = catalog.indexes.valueIterator();
+    while (iit.next()) |idx| {
+        if (idx.state != .ready or idx.fulltext or idx.columns.items.len == 0) continue;
+        if (!std.ascii.eqlIgnoreCase(idx.table_name, tbl.name)) continue;
+        if (!std.ascii.eqlIgnoreCase(idx.columns.items[0], col_name)) continue;
+        var has_prefix = false;
+        for (idx.prefix_lens.items) |pl| if (pl != 0) {
+            has_prefix = true;
+            break;
+        };
+        if (has_prefix) continue;
+
+        const c0_tidx = tbl.findColumnIndex(idx.columns.items[0]) orelse continue;
+        const c0_spec = tbl.columns.items[c0_tidx].type_spec;
+        if (!isRangeSafePkType(c0_spec.col_type) or c0_spec.logical_type == .boolean) continue;
+        const c0_coll = tbl.columns.items[c0_tidx].effectiveCollation(tbl.default_collation, catalog.collation);
+        if (c0_spec.col_type == .text and c0_coll != .binary) continue;
+
+        var all_decodable = true;
+        var all_int = (idx.columns.items.len == 2);
+        for (idx.columns.items) |ic_name| {
+            const ci = tbl.findColumnIndex(ic_name) orelse {
+                all_decodable = false;
+                break;
+            };
+            const sp = tbl.columns.items[ci].type_spec;
+            const coll = tbl.columns.items[ci].effectiveCollation(tbl.default_collation, catalog.collation);
+            const ok_dec = (sp.col_type == .integer or sp.col_type == .unsigned or sp.col_type == .real or sp.col_type == .blob or (sp.col_type == .text and coll == .binary));
+            if (!ok_dec or sp.logical_type == .boolean) {
+                all_decodable = false;
+                break;
+            }
+            if (sp.col_type != .integer) all_int = false;
+        }
+        if (!all_decodable) continue;
+
+        var proj_pos: std.ArrayList(usize) = .empty;
+        errdefer proj_pos.deinit(allocator);
+        var names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+        }
+        var specs: std.ArrayList(value_mod.TypeSpec) = .empty;
+        errdefer specs.deinit(allocator);
+
+        var covered = true;
+        for (sel.columns) |item| {
+            switch (item) {
+                .star, .qualified_star => {
+                    for (tbl.columns.items) |c| {
+                        var found_pos: ?usize = null;
+                        for (idx.columns.items, 0..) |ic_name, ip| {
+                            if (std.ascii.eqlIgnoreCase(ic_name, c.name)) {
+                                found_pos = ip;
+                                break;
+                            }
+                        }
+                        if (found_pos) |fp| {
+                            try proj_pos.append(allocator, fp);
+                            try names.append(allocator, try allocator.dupe(u8, c.name));
+                            try specs.append(allocator, c.type_spec);
+                        } else {
+                            covered = false;
+                            break;
+                        }
+                    }
+                    if (!covered) break;
+                },
+                .expr => |ex| {
+                    if (ex.expr.* != .column_ref) {
+                        covered = false;
+                        break;
+                    }
+                    const cn = ex.expr.column_ref.column;
+                    var found_pos: ?usize = null;
+                    for (idx.columns.items, 0..) |ic_name, ip| {
+                        if (std.ascii.eqlIgnoreCase(ic_name, cn)) {
+                            found_pos = ip;
+                            break;
+                        }
+                    }
+                    if (found_pos) |fp| {
+                        const ci = tbl.findColumnIndex(cn) orelse {
+                            covered = false;
+                            break;
+                        };
+                        try proj_pos.append(allocator, fp);
+                        try names.append(allocator, try allocator.dupe(u8, ex.alias orelse tbl.columns.items[ci].name));
+                        try specs.append(allocator, tbl.columns.items[ci].type_spec);
+                    } else {
+                        covered = false;
+                        break;
+                    }
+                },
+            }
+        }
+        if (!covered) {
+            proj_pos.deinit(allocator);
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+            specs.deinit(allocator);
+            continue;
+        }
+
+        return .{ .covering_index_in = .{
+            .table_name = try allocator.dupe(u8, canon),
+            .index_prefix = idx.indexPrefix(),
+            .num_idx_cols = idx.columns.items.len,
+            .col0_type_spec = c0_spec,
+            .col0_collation = c0_coll,
+            .fast_2int_idx = all_int,
+            .param_indices = try param_indices.toOwnedSlice(allocator),
+            .proj_idx_positions = try proj_pos.toOwnedSlice(allocator),
+            .proj_names = try names.toOwnedSlice(allocator),
+            .proj_specs = try specs.toOwnedSlice(allocator),
+        } };
+    }
+
+    param_indices.deinit(allocator);
+    return .none;
 }
 
 fn tableHasTriggersOrIndexesOrFks(catalog: *const Catalog, canon: []const u8, tbl: *const TableInfo) bool {
@@ -2492,6 +2871,487 @@ fn execRangeLimitSelectIntoImpl(
         &vctx,
         VisitIntoCtx.onFound,
     );
+}
+
+fn nextPrefixStack(buf: []u8) ?[]const u8 {
+    var i = buf.len;
+    while (i > 0) {
+        i -= 1;
+        if (buf[i] < 0xFF) {
+            buf[i] += 1;
+            return buf[0 .. i + 1];
+        }
+    }
+    return null;
+}
+
+fn resolveCoveringIdxBoundsStack(
+    allocator: std.mem.Allocator,
+    plan: *const CoveringIndexRangeLimitPlan,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    lo_stack: *[128]u8,
+    lo_heap: *std.ArrayList(u8),
+    hi_stack: *[128]u8,
+    hi_heap: *std.ArrayList(u8),
+) !ResolvedRangeBounds {
+    const lim: usize = switch (plan.limit_source) {
+        .constant => |c| c,
+        .param => |pi| blk: {
+            if (pi >= params.len) return error.MissingParameter;
+            const lv = params[pi];
+            if (lv.isNull()) return .{ .empty = true };
+            const li = lv.toInt64() catch return .{ .empty = true };
+            if (li <= 0) return .{ .empty = true };
+            break :blk @intCast(li);
+        },
+    };
+    if (lim == 0) return .{ .empty = true };
+
+    var res = ResolvedRangeBounds{
+        .lower = &plan.index_prefix,
+        .lower_inclusive = true,
+        .upper = &plan.index_range_end,
+        .upper_inclusive = false,
+        .limit = lim,
+    };
+
+    if (plan.lower_source != .none) {
+        const raw_v: Value = switch (plan.lower_source) {
+            .param => |pi| if (pi < params.len) params[pi] else return error.MissingParameter,
+            .constant => |cv| cv,
+            .none => unreachable,
+        };
+        if (raw_v.isNull()) return .{ .empty = true };
+        if (raw_v == .integer and plan.col0_type_spec.col_type == .integer) {
+            @memcpy(lo_stack[0..11], &plan.index_prefix);
+            lo_stack[11] = 0x01;
+            const enc_u: u64 = @as(u64, @bitCast(raw_v.integer)) ^ (@as(u64, 1) << 63);
+            if (plan.lower_inclusive) {
+                std.mem.writeInt(u64, lo_stack[12..20], enc_u, .big);
+                res.lower = lo_stack[0..20];
+            } else {
+                if (enc_u == std.math.maxInt(u64)) {
+                    lo_stack[11] = 0x02;
+                    res.lower = lo_stack[0..12];
+                } else {
+                    std.mem.writeInt(u64, lo_stack[12..20], enc_u + 1, .big);
+                    res.lower = lo_stack[0..20];
+                }
+            }
+        } else {
+            var coerced = value_mod.coerceForColumnBorrowed(allocator, raw_v, plan.col0_type_spec, dialect) catch return .{ .empty = true };
+            defer coerced.deinit(allocator);
+            const encoded = try encodeSinglePkKeyStack(allocator, &plan.index_prefix, plan.col0_collation, coerced.val, lo_stack, lo_heap);
+            if (plan.lower_inclusive) {
+                res.lower = encoded;
+            } else {
+                if (lo_heap.items.len > 0) {
+                    res.lower = nextPrefixStack(lo_heap.items) orelse return .{ .empty = true };
+                } else {
+                    res.lower = nextPrefixStack(lo_stack[0..encoded.len]) orelse return .{ .empty = true };
+                }
+            }
+        }
+        res.lower_inclusive = true;
+    }
+
+    if (plan.upper_source != .none) {
+        const raw_v: Value = switch (plan.upper_source) {
+            .param => |pi| if (pi < params.len) params[pi] else return error.MissingParameter,
+            .constant => |cv| cv,
+            .none => unreachable,
+        };
+        if (raw_v.isNull()) return .{ .empty = true };
+        if (raw_v == .integer and plan.col0_type_spec.col_type == .integer) {
+            @memcpy(hi_stack[0..11], &plan.index_prefix);
+            hi_stack[11] = 0x01;
+            const enc_u: u64 = @as(u64, @bitCast(raw_v.integer)) ^ (@as(u64, 1) << 63);
+            if (!plan.upper_inclusive) {
+                std.mem.writeInt(u64, hi_stack[12..20], enc_u, .big);
+                res.upper = hi_stack[0..20];
+            } else {
+                if (enc_u == std.math.maxInt(u64)) {
+                    hi_stack[11] = 0x02;
+                    res.upper = hi_stack[0..12];
+                } else {
+                    std.mem.writeInt(u64, hi_stack[12..20], enc_u + 1, .big);
+                    res.upper = hi_stack[0..20];
+                }
+            }
+        } else {
+            var coerced = value_mod.coerceForColumnBorrowed(allocator, raw_v, plan.col0_type_spec, dialect) catch return .{ .empty = true };
+            defer coerced.deinit(allocator);
+            const encoded = try encodeSinglePkKeyStack(allocator, &plan.index_prefix, plan.col0_collation, coerced.val, hi_stack, hi_heap);
+            if (!plan.upper_inclusive) {
+                res.upper = encoded;
+            } else {
+                if (hi_heap.items.len > 0) {
+                    res.upper = nextPrefixStack(hi_heap.items) orelse &plan.index_range_end;
+                } else {
+                    res.upper = nextPrefixStack(hi_stack[0..encoded.len]) orelse &plan.index_range_end;
+                }
+            }
+        }
+        res.upper_inclusive = false;
+    }
+
+    if (std.mem.order(u8, res.lower, res.upper) != .lt) {
+        return .{ .empty = true };
+    }
+    return res;
+}
+
+fn decodeCoveringIdxKeyInto(
+    allocator: std.mem.Allocator,
+    arena_ptr: ?*value_mod.FlatRowArena,
+    fast_2int_idx: bool,
+    num_idx_cols: usize,
+    proj_idx_positions: []const usize,
+    user_key: []const u8,
+    dst: []Value,
+) !void {
+    if (fast_2int_idx and user_key.len >= 29 and user_key[11] == 0x01 and user_key[20] == 0x01) {
+        const v0: i64 = @bitCast(std.mem.readInt(u64, user_key[12..20], .big) ^ (@as(u64, 1) << 63));
+        const v1: i64 = @bitCast(std.mem.readInt(u64, user_key[21..29], .big) ^ (@as(u64, 1) << 63));
+        const pair = [2]i64{ v0, v1 };
+        for (proj_idx_positions, 0..) |ip, oi| {
+            if (arena_ptr == null) dst[oi].deinit(allocator);
+            dst[oi] = .{ .integer = pair[ip] };
+        }
+        return;
+    }
+    var decoded: [16]Value = @splat(.null_val);
+    const n_dec = @min(num_idx_cols, decoded.len);
+    defer for (decoded[0..n_dec]) |*dv| dv.deinit(allocator);
+    var pos: usize = 11;
+    for (0..n_dec) |i| {
+        const d = (try value_mod.decodeClusteredValue(allocator, user_key, pos)) orelse return error.CorruptIndexKey;
+        decoded[i] = d.value;
+        pos = d.next_pos;
+    }
+    for (proj_idx_positions, 0..) |ip, oi| {
+        if (arena_ptr) |fa| {
+            dst[oi] = switch (decoded[ip]) {
+                .text => |s| .{ .text = try fa.dupeBytes(s) },
+                .blob => |s| .{ .blob = try fa.dupeBytes(s) },
+                else => decoded[ip],
+            };
+        } else {
+            dst[oi].deinit(allocator);
+            dst[oi] = try decoded[ip].clone(allocator);
+        }
+    }
+}
+
+pub fn execCoveringIndexRangeLimitPlan(
+    allocator: std.mem.Allocator,
+    plan: *const CoveringIndexRangeLimitPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+) !ExecResult {
+    var res = ExecResult.init(allocator);
+    errdefer res.deinit();
+    try res.columns.ensureTotalCapacity(allocator, plan.proj_names.len);
+    for (plan.proj_names, 0..) |nm, i| {
+        try res.addColumn(nm, plan.proj_specs[i]);
+    }
+
+    var lo_stack: [128]u8 = undefined;
+    var lo_heap: std.ArrayList(u8) = .empty;
+    defer lo_heap.deinit(allocator);
+    var hi_stack: [128]u8 = undefined;
+    var hi_heap: std.ArrayList(u8) = .empty;
+    defer hi_heap.deinit(allocator);
+
+    const bounds = try resolveCoveringIdxBoundsStack(allocator, plan, params, dialect, &lo_stack, &lo_heap, &hi_stack, &hi_heap);
+    if (bounds.empty) return res;
+
+    try res.rows.ensureTotalCapacity(allocator, @min(bounds.limit, 1024));
+    const VisitCtx = struct {
+        allocator: std.mem.Allocator,
+        plan: *const CoveringIndexRangeLimitPlan,
+        res: *ExecResult,
+
+        fn onFound(c: *@This(), user_key: []const u8, _: []const u8) !void {
+            const row = try c.allocator.alloc(Value, c.plan.proj_idx_positions.len);
+            @memset(row, .null_val);
+            errdefer {
+                for (row) |*v| v.deinit(c.allocator);
+                c.allocator.free(row);
+            }
+            try decodeCoveringIdxKeyInto(c.allocator, null, c.plan.fast_2int_idx, c.plan.num_idx_cols, c.plan.proj_idx_positions, user_key, row);
+            try c.res.rows.append(c.allocator, row);
+        }
+    };
+    var vctx = VisitCtx{ .allocator = allocator, .plan = plan, .res = &res };
+    _ = try lsm.visitRangeLimitWithSlot(allocator, bounds.lower, bounds.lower_inclusive, bounds.upper, bounds.upper_inclusive, bounds.limit, snap, reader_slot, &vctx, VisitCtx.onFound);
+    return res;
+}
+
+pub fn execCoveringIndexRangeLimitInto(
+    allocator: std.mem.Allocator,
+    plan: *const CoveringIndexRangeLimitPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    return execCoveringIndexRangeLimitIntoImpl(allocator, null, plan, lsm, snap, params, dialect, reader_slot, out_rows);
+}
+
+pub fn execCoveringIndexRangeLimitIntoArena(
+    allocator: std.mem.Allocator,
+    row_arena: *value_mod.FlatRowArena,
+    plan: *const CoveringIndexRangeLimitPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    return execCoveringIndexRangeLimitIntoImpl(allocator, row_arena, plan, lsm, snap, params, dialect, reader_slot, out_rows);
+}
+
+fn execCoveringIndexRangeLimitIntoImpl(
+    allocator: std.mem.Allocator,
+    row_arena: ?*value_mod.FlatRowArena,
+    plan: *const CoveringIndexRangeLimitPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    var lo_stack: [128]u8 = undefined;
+    var lo_heap: std.ArrayList(u8) = .empty;
+    defer lo_heap.deinit(allocator);
+    var hi_stack: [128]u8 = undefined;
+    var hi_heap: std.ArrayList(u8) = .empty;
+    defer hi_heap.deinit(allocator);
+
+    const bounds = try resolveCoveringIdxBoundsStack(allocator, plan, params, dialect, &lo_stack, &lo_heap, &hi_stack, &hi_heap);
+    if (bounds.empty) return 0;
+    if (bounds.limit > out_rows.len) return error.BufferTooSmall;
+    for (out_rows[0..bounds.limit]) |r| {
+        if (r.len < plan.proj_idx_positions.len) return error.BufferTooSmall;
+    }
+
+    const VisitIntoCtx = struct {
+        allocator: std.mem.Allocator,
+        arena_ptr: ?*value_mod.FlatRowArena,
+        plan: *const CoveringIndexRangeLimitPlan,
+        out_rows: [][]Value,
+        count: usize = 0,
+
+        fn onFound(c: *@This(), user_key: []const u8, _: []const u8) !void {
+            try decodeCoveringIdxKeyInto(c.allocator, c.arena_ptr, c.plan.fast_2int_idx, c.plan.num_idx_cols, c.plan.proj_idx_positions, user_key, c.out_rows[c.count]);
+            c.count += 1;
+        }
+    };
+    var vctx = VisitIntoCtx{
+        .allocator = allocator,
+        .arena_ptr = row_arena,
+        .plan = plan,
+        .out_rows = out_rows,
+    };
+    return lsm.visitRangeLimitWithSlot(allocator, bounds.lower, bounds.lower_inclusive, bounds.upper, bounds.upper_inclusive, bounds.limit, snap, reader_slot, &vctx, VisitIntoCtx.onFound);
+}
+
+fn runCoveringIndexInQuery(
+    allocator: std.mem.Allocator,
+    plan: *const CoveringIndexInPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    ctx: anytype,
+    comptime onFound: fn (@TypeOf(ctx), []const u8, []const u8) anyerror!void,
+) !void {
+    const n_params = plan.param_indices.len;
+    if (n_params == 0) return;
+
+    // Zero-alloc stack fast path for integer leading index column (<= 2048 IN params)
+    if (plan.col0_type_spec.col_type == .integer and n_params <= 2048) {
+        var enc_u64s: [2048]u64 = undefined;
+        var count: usize = 0;
+        for (plan.param_indices) |pi| {
+            if (pi >= params.len) return error.MissingParameter;
+            const raw = params[pi];
+            if (raw == .null_val) continue;
+            const iv: i64 = switch (raw) {
+                .integer => |v| v,
+                else => blk: {
+                    var c = value_mod.coerceForColumnBorrowed(allocator, raw, plan.col0_type_spec, dialect) catch continue;
+                    defer c.deinit(allocator);
+                    if (c.val != .integer) continue;
+                    break :blk c.val.integer;
+                },
+            };
+            enc_u64s[count] = @as(u64, @bitCast(iv)) ^ (@as(u64, 1) << 63);
+            count += 1;
+        }
+        if (count == 0) return;
+        std.sort.pdq(u64, enc_u64s[0..count], {}, std.sort.asc(u64));
+        var uniq: usize = 0;
+        var key_bufs: [2048][20]u8 = undefined;
+        var pfx_slices: [2048][]const u8 = undefined;
+        for (enc_u64s[0..count]) |eu| {
+            if (uniq > 0 and eu == enc_u64s[uniq - 1]) continue;
+            enc_u64s[uniq] = eu;
+            @memcpy(key_bufs[uniq][0..11], &plan.index_prefix);
+            key_bufs[uniq][11] = 0x01;
+            std.mem.writeInt(u64, key_bufs[uniq][12..20], eu, .big);
+            pfx_slices[uniq] = key_bufs[uniq][0..20];
+            uniq += 1;
+        }
+        return lsm.multiVisitPrefixesWithSlot(allocator, pfx_slices[0..uniq], snap, reader_slot, ctx, onFound);
+    }
+
+    // General path for arbitrary key types (TEXT, BLOB, REAL, UNSIGNED) or > 2048 IN params
+    var arena_bytes: std.ArrayList(u8) = .empty;
+    defer arena_bytes.deinit(allocator);
+    const Span = struct { off: usize, len: usize };
+    var spans: std.ArrayList(Span) = .empty;
+    defer spans.deinit(allocator);
+    try spans.ensureTotalCapacity(allocator, n_params);
+
+    for (plan.param_indices) |pi| {
+        if (pi >= params.len) return error.MissingParameter;
+        const raw = params[pi];
+        if (raw == .null_val) continue;
+        var coerced = value_mod.coerceForColumnBorrowed(allocator, raw, plan.col0_type_spec, dialect) catch continue;
+        defer coerced.deinit(allocator);
+        if (coerced.val == .null_val) continue;
+        const off = arena_bytes.items.len;
+        try arena_bytes.appendSlice(allocator, &plan.index_prefix);
+        try value_mod.appendClusteredValue(&arena_bytes, allocator, coerced.val, plan.col0_collation);
+        spans.appendAssumeCapacity(.{ .off = off, .len = arena_bytes.items.len - off });
+    }
+    if (spans.items.len == 0) return;
+
+    const slices = try allocator.alloc([]const u8, spans.items.len);
+    defer allocator.free(slices);
+    for (spans.items, 0..) |sp, i| slices[i] = arena_bytes.items[sp.off .. sp.off + sp.len];
+    std.sort.pdq([]const u8, slices, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    var uniq: usize = 0;
+    for (slices) |s| {
+        if (uniq > 0 and std.mem.eql(u8, s, slices[uniq - 1])) continue;
+        slices[uniq] = s;
+        uniq += 1;
+    }
+    return lsm.multiVisitPrefixesWithSlot(allocator, slices[0..uniq], snap, reader_slot, ctx, onFound);
+}
+
+pub fn execCoveringIndexInPlan(
+    allocator: std.mem.Allocator,
+    plan: *const CoveringIndexInPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+) !ExecResult {
+    var res = ExecResult.init(allocator);
+    errdefer res.deinit();
+    try res.columns.ensureTotalCapacity(allocator, plan.proj_names.len);
+    for (plan.proj_names, 0..) |nm, i| {
+        try res.addColumn(nm, plan.proj_specs[i]);
+    }
+    const VisitCtx = struct {
+        allocator: std.mem.Allocator,
+        plan: *const CoveringIndexInPlan,
+        res: *ExecResult,
+
+        fn onFound(c: *@This(), user_key: []const u8, _: []const u8) !void {
+            const row = try c.allocator.alloc(Value, c.plan.proj_idx_positions.len);
+            @memset(row, .null_val);
+            errdefer {
+                for (row) |*v| v.deinit(c.allocator);
+                c.allocator.free(row);
+            }
+            try decodeCoveringIdxKeyInto(c.allocator, null, c.plan.fast_2int_idx, c.plan.num_idx_cols, c.plan.proj_idx_positions, user_key, row);
+            try c.res.rows.append(c.allocator, row);
+        }
+    };
+    var vctx = VisitCtx{ .allocator = allocator, .plan = plan, .res = &res };
+    try runCoveringIndexInQuery(allocator, plan, lsm, snap, params, dialect, reader_slot, &vctx, VisitCtx.onFound);
+    return res;
+}
+
+pub fn execCoveringIndexInInto(
+    allocator: std.mem.Allocator,
+    plan: *const CoveringIndexInPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    return execCoveringIndexInIntoImpl(allocator, null, plan, lsm, snap, params, dialect, reader_slot, out_rows);
+}
+
+pub fn execCoveringIndexInIntoArena(
+    allocator: std.mem.Allocator,
+    row_arena: *value_mod.FlatRowArena,
+    plan: *const CoveringIndexInPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    return execCoveringIndexInIntoImpl(allocator, row_arena, plan, lsm, snap, params, dialect, reader_slot, out_rows);
+}
+
+fn execCoveringIndexInIntoImpl(
+    allocator: std.mem.Allocator,
+    row_arena: ?*value_mod.FlatRowArena,
+    plan: *const CoveringIndexInPlan,
+    lsm: *lsm_mod.LSMTree,
+    snap: u64,
+    params: []const Value,
+    dialect: value_mod.Dialect,
+    reader_slot: ?usize,
+    out_rows: [][]Value,
+) !usize {
+    const VisitIntoCtx = struct {
+        allocator: std.mem.Allocator,
+        arena_ptr: ?*value_mod.FlatRowArena,
+        plan: *const CoveringIndexInPlan,
+        out_rows: [][]Value,
+        count: usize = 0,
+
+        fn onFound(c: *@This(), user_key: []const u8, _: []const u8) !void {
+            if (c.count >= c.out_rows.len or c.out_rows[c.count].len < c.plan.proj_idx_positions.len) {
+                return error.BufferTooSmall;
+            }
+            try decodeCoveringIdxKeyInto(c.allocator, c.arena_ptr, c.plan.fast_2int_idx, c.plan.num_idx_cols, c.plan.proj_idx_positions, user_key, c.out_rows[c.count]);
+            c.count += 1;
+        }
+    };
+    var vctx = VisitIntoCtx{
+        .allocator = allocator,
+        .arena_ptr = row_arena,
+        .plan = plan,
+        .out_rows = out_rows,
+    };
+    try runCoveringIndexInQuery(allocator, plan, lsm, snap, params, dialect, reader_slot, &vctx, VisitIntoCtx.onFound);
+    return vctx.count;
 }
 
 /// Per-session prepared plan cache keyed by SQL text, automatically invalidated when `catalog.version` advances.

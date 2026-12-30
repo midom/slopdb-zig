@@ -3438,7 +3438,7 @@ pub const LSMTree = struct {
                                     cur_r = null;
                                 }
                             }
-                            const r = cur_r orelse break;
+                            const r = cur_r orelse continue;
                             if (ku64 < cur_min_u64 or r.point_index.len == 0) continue;
                             const guess = r.pointIndexGuessU64(ku64);
                             @prefetch(&r.point_index[guess], .{ .rw = .read, .locality = 1, .cache = .data });
@@ -5839,7 +5839,7 @@ pub const LSMTree = struct {
         }
 
         inline fn opType(self: *const SstLevelRangeCursor) key_mod.OpType {
-            return if (self.mode == .zfb) .value else self.raw_ik.op_type;
+            return if (self.mode == .zfb) self.zfb.opType() else self.raw_ik.op_type;
         }
 
         inline fn checkUpper(self: *const SstLevelRangeCursor, uk: []const u8) bool {
@@ -6114,6 +6114,108 @@ pub const LSMTree = struct {
                 },
                 .block_exhausted => return self.advanceAcrossBlocks(lockfree, prev_key),
             }
+        }
+
+        const PrefixRel = enum { before, match, past };
+
+        inline fn compareKeyToPrefix(k: []const u8, pfx: []const u8) PrefixRel {
+            const n = @min(k.len, pfx.len);
+            const ord = std.mem.order(u8, k[0..n], pfx[0..n]);
+            if (ord == .lt) return .before;
+            if (ord == .gt) return .past;
+            return if (k.len >= pfx.len) .match else .before;
+        }
+
+        /// Monotonic forward seek for sorted prefix queries. Reuses already-pinned ZFB blocks
+        /// and skips opening SSTables whose `smallest.user_key` is already strictly past `pfx`.
+        fn seekForwardForPrefix(
+            self: *SstLevelRangeCursor,
+            comptime lockfree: bool,
+            pfx: []const u8,
+            hint_r: ?*const sstable_mod.SSTableReader,
+            hint_fi: usize,
+            hint_bi: usize,
+        ) !void {
+            if (self.valid) {
+                const rel = compareKeyToPrefix(self.userKey(), pfx);
+                if (rel != .before) return;
+            }
+
+            // Fast path when caller already resolved (file_idx, reader, blk_idx) via 32-way prefetch!
+            if (hint_r) |hr| {
+                self.file_idx = hint_fi;
+                if (self.reader == hr and self.blk_idx == hint_bi and self.mode == .zfb and self.zfb.kind != .none) {
+                    switch (self.zfb.kind) {
+                        .zfb1 => self.zfb = block_mod.ZfbBlockCursor.initZfb1(self.zfb.base_ptr, self.zfb.count, self.zfb.vlen, self.snap, pfx, true),
+                        .zfb2 => self.zfb = block_mod.ZfbBlockCursor.initZfb2(self.zfb.base_ptr, self.zfb.count, self.snap, pfx, true),
+                        .zfb3 => self.zfb = block_mod.ZfbBlockCursor.initZfb3(self.zfb.base_ptr, self.zfb.count, self.zfb.dir_off, self.snap, pfx, true),
+                        .none => unreachable,
+                    }
+                    if (self.finishZfbOpen(null) == .found) return;
+                    return self.advanceAcrossBlocks(lockfree, null);
+                }
+                if (hint_bi < hr.point_index.len) {
+                    self.reader = hr;
+                    self.blk_idx = hint_bi;
+                    if (try self.openBlock(lockfree, hr, hint_bi, pfx, true, null) == .found) return;
+                    return self.advanceAcrossBlocks(lockfree, null);
+                }
+                self.valid = false;
+                return;
+            }
+
+            // Stay inside current file if `pfx <= files[file_idx].largest.user_key`
+            if (self.file_idx < self.file_end) {
+                const cur_fm = &self.files[self.file_idx];
+                if (std.mem.order(u8, cur_fm.largest.user_key, pfx) == .lt) {
+                    // Advance monotonically across disjoint level files
+                    self.reader = null;
+                    self.valid = false;
+                    const rem = self.files[self.file_idx + 1 .. self.file_end];
+                    const adv = findFirstOverlappingFile(rem, pfx, true);
+                    self.file_idx = self.file_idx + 1 + adv;
+                }
+            }
+
+            if (self.file_idx >= self.file_end) {
+                self.valid = false;
+                return;
+            }
+
+            const fm = &self.files[self.file_idx];
+            // If even the smallest key in this file is strictly past `pfx`, park here without opening a block!
+            if (compareKeyToPrefix(fm.smallest.user_key, pfx) == .past) {
+                self.valid = false;
+                return;
+            }
+
+            const r = self.lsm.fileReader(fm) orelse {
+                self.valid = false;
+                return;
+            };
+            const bi = r.pointIndexSeek(pfx);
+            if (bi >= r.point_index.len) {
+                self.file_idx += 1;
+                self.reader = null;
+                self.valid = false;
+                return;
+            }
+            // Same ZFB block reuse (0 BlockCache lookups!)
+            if (self.reader == r and self.blk_idx == bi and self.mode == .zfb and self.zfb.kind != .none) {
+                switch (self.zfb.kind) {
+                    .zfb1 => self.zfb = block_mod.ZfbBlockCursor.initZfb1(self.zfb.base_ptr, self.zfb.count, self.zfb.vlen, self.snap, pfx, true),
+                    .zfb2 => self.zfb = block_mod.ZfbBlockCursor.initZfb2(self.zfb.base_ptr, self.zfb.count, self.snap, pfx, true),
+                    .zfb3 => self.zfb = block_mod.ZfbBlockCursor.initZfb3(self.zfb.base_ptr, self.zfb.count, self.zfb.dir_off, self.snap, pfx, true),
+                    .none => unreachable,
+                }
+                if (self.finishZfbOpen(null) == .found) return;
+                return self.advanceAcrossBlocks(lockfree, null);
+            }
+
+            self.reader = r;
+            self.blk_idx = bi;
+            if (try self.openBlock(lockfree, r, bi, pfx, true, null) == .found) return;
+            return self.advanceAcrossBlocks(lockfree, null);
         }
     };
 
@@ -6675,6 +6777,494 @@ pub const LSMTree = struct {
             return self.visitRangeLimitFallback(allocator, lower, lower_inclusive, upper, upper_inclusive, limit, snapshot_in, ctx, onFound);
         }
         return delivered;
+    }
+
+    fn runMultiPrefixFast(
+        self: *LSMTree,
+        comptime lockfree: bool,
+        allocator: std.mem.Allocator,
+        sorted_prefixes: []const []const u8,
+        snap: u64,
+        reader_slot: ?usize,
+        ctx: anytype,
+        comptime onFound: fn (@TypeOf(ctx), []const u8, []const u8) anyerror!void,
+    ) !bool {
+        const min_pfx = sorted_prefixes[0];
+        const max_pfx = sorted_prefixes[sorted_prefixes.len - 1];
+
+        // 1. Set up reusable MemTable + immutable MemTable cursors with monotonic ReadFingers
+        var mem_ptrs: [2]*const memtable_mod.MemTable = undefined;
+        var mem_fingers: [2]memtable_mod.MemTable.ReadFinger = undefined;
+        var mem_cursors: [2]memtable_mod.MemTable.RangeCursor = undefined;
+        var num_mem: usize = 0;
+        if (self.mem.entry_count.load(.acquire) > 0) {
+            mem_ptrs[num_mem] = self.mem;
+            mem_fingers[num_mem] = memtable_mod.MemTable.ReadFinger.init(self.mem);
+            mem_cursors[num_mem] = .{ .snap = snap };
+            num_mem += 1;
+        }
+        if (self.imm) |im| {
+            if (im.entry_count.load(.acquire) > 0) {
+                mem_ptrs[num_mem] = im;
+                mem_fingers[num_mem] = memtable_mod.MemTable.ReadFinger.init(im);
+                mem_cursors[num_mem] = .{ .snap = snap };
+                num_mem += 1;
+            }
+        }
+
+        // 2. Set up reusable SSTable cursors for overlapping L0 files + disjoint L1..L6 levels
+        var sst_cursors: [70]SstLevelRangeCursor = undefined;
+        var num_sst: usize = 0;
+        defer {
+            for (sst_cursors[0..num_sst]) |*sc| sc.deinit();
+        }
+
+        const l0_files = self.levels[0].items;
+        for (l0_files, 0..) |*fm, fi| {
+            if (std.mem.order(u8, fm.largest.user_key, min_pfx) == .lt) continue;
+            if (SstLevelRangeCursor.compareKeyToPrefix(fm.smallest.user_key, max_pfx) == .past) continue;
+            if (num_sst >= 64) return false;
+            sst_cursors[num_sst] = .{
+                .lsm = self,
+                .allocator = allocator,
+                .files = l0_files,
+                .file_idx = fi,
+                .file_end = fi + 1,
+                .snap = snap,
+                .upper = null,
+                .upper_inclusive = false,
+                .reader_slot = reader_slot,
+            };
+            num_sst += 1;
+        }
+
+        var heaviest_sst_idx: ?usize = null;
+        var heaviest_file_count: usize = 0;
+        for (1..options_mod.max_levels) |lv| {
+            const files = self.levels[lv].items;
+            if (files.len == 0) continue;
+            const fi = findFirstOverlappingFile(files, min_pfx, true);
+            if (fi >= files.len) continue;
+            if (SstLevelRangeCursor.compareKeyToPrefix(files[fi].smallest.user_key, max_pfx) == .past) continue;
+            sst_cursors[num_sst] = .{
+                .lsm = self,
+                .allocator = allocator,
+                .files = files,
+                .file_idx = fi,
+                .file_end = files.len,
+                .snap = snap,
+                .upper = null,
+                .upper_inclusive = false,
+                .reader_slot = reader_slot,
+            };
+            if (files.len > heaviest_file_count) {
+                heaviest_file_count = files.len;
+                heaviest_sst_idx = num_sst;
+            }
+            num_sst += 1;
+        }
+
+        // 3. Process sorted prefixes in 32-key chunks with:
+        //    - 32-way prefix Bloom prefetching & filtering across MemTable + L0..L3
+        //    - 2-stage ZFB3 directory + micro-bucket DRAM prefetching on the heaviest disjoint level (e.g., L5)!
+        const CHUNK: usize = 32;
+        var pf_h64: [CHUNK]u64 = undefined;
+        var pf_has_bloom: [CHUNK]bool = undefined;
+        var pf_r: [CHUNK]?*const sstable_mod.SSTableReader = undefined;
+        var pf_fi: [CHUNK]usize = undefined;
+        var pf_bi: [CHUNK]usize = undefined;
+        var pf_z3_ptr: [CHUNK]?[*]const u8 = undefined;
+        var pf_z3_cnt: [CHUNK]u16 = undefined;
+        var pf_z3_dir: [CHUNK]u16 = undefined;
+
+        var base: usize = 0;
+        while (base < sorted_prefixes.len) : (base += CHUNK) {
+            const n = @min(CHUNK, sorted_prefixes.len - base);
+
+            // Stage 3a: Hash prefixes + prefetch MemTable/L0 prefix Blooms + prefetch L5 ZFB3 headers/directories!
+            for (0..n) |j| {
+                const pfx = sorted_prefixes[base + j];
+                if (bloom_mod.extractIndexCol0Prefix(pfx)) |ep| {
+                    if (ep.len == pfx.len) {
+                        const h = bloom_mod.fastBloomHash64(pfx);
+                        pf_h64[j] = h;
+                        pf_has_bloom[j] = true;
+                        for (0..num_mem) |mi| mem_ptrs[mi].prefetchBloom(h);
+                        for (0..num_sst) |si| {
+                            const sc = &sst_cursors[si];
+                            if (sc.file_end == sc.file_idx + 1) {
+                                if (self.fileReader(&sc.files[sc.file_idx])) |r| {
+                                    if (r.hasPrefixFastBloom()) r.prefetchPrefixFastBloom(h);
+                                }
+                            }
+                        }
+                    } else {
+                        pf_has_bloom[j] = false;
+                        pf_h64[j] = 0;
+                    }
+                } else {
+                    pf_has_bloom[j] = false;
+                    pf_h64[j] = 0;
+                }
+                pf_r[j] = null;
+                pf_bi[j] = 0;
+                pf_z3_ptr[j] = null;
+            }
+
+            if (lockfree and heaviest_sst_idx != null and heaviest_file_count >= 2) {
+                const hsc = &sst_cursors[heaviest_sst_idx.?];
+                var scan_fi = hsc.file_idx;
+                for (0..n) |j| {
+                    const pfx = sorted_prefixes[base + j];
+                    while (scan_fi < hsc.file_end and std.mem.order(u8, hsc.files[scan_fi].largest.user_key, pfx) == .lt) {
+                        scan_fi += 1;
+                    }
+                    pf_fi[j] = scan_fi;
+                    if (scan_fi >= hsc.file_end) continue;
+                    const fm = &hsc.files[scan_fi];
+                    if (SstLevelRangeCursor.compareKeyToPrefix(fm.smallest.user_key, pfx) == .past) continue;
+                    const r = self.fileReader(fm) orelse continue;
+                    const bi = r.pointIndexSeek(pfx);
+                    if (bi >= r.point_index.len) continue;
+                    pf_r[j] = r;
+                    pf_bi[j] = bi;
+                    const pv = r.point_index[bi].cached_slot.load(.acquire);
+                    switch (cache_mod.BlockCache.unpackDirectSlot(pv)) {
+                        .zfb3 => |z3| {
+                            pf_z3_ptr[j] = z3.base_ptr;
+                            pf_z3_cnt[j] = @intCast(z3.count);
+                            pf_z3_dir[j] = @intCast(z3.dir_off);
+                            @prefetch(z3.base_ptr, .{ .rw = .read, .locality = 1, .cache = .data });
+                            @prefetch(z3.base_ptr + z3.dir_off, .{ .rw = .read, .locality = 1, .cache = .data });
+                        },
+                        .zfb2 => |z2| {
+                            @prefetch(z2.base_ptr, .{ .rw = .read, .locality = 1, .cache = .data });
+                        },
+                        .zfb => |z1| {
+                            @prefetch(z1.entries_ptr, .{ .rw = .read, .locality = 1, .cache = .data });
+                        },
+                        else => {},
+                    }
+                }
+
+                // Stage 3b: Prefetch the exact target ZFB3 micro-bucket inside each block (hides 2nd DRAM miss!)
+                for (0..n) |j| {
+                    const bp = pf_z3_ptr[j] orelse continue;
+                    const pfx = sorted_prefixes[base + j];
+                    const pfx_len: usize = bp[7];
+                    if (pfx.len < pfx_len) continue;
+                    const sfx = pfx[pfx_len..];
+                    var h_acc: u64 = 0;
+                    const hc = @min(@as(usize, 8), sfx.len);
+                    for (sfx[0..hc], 0..) |ch, ci| h_acc |= @as(u64, ch) << @intCast(56 - 8 * ci);
+                    const target_h32: u32 = @truncate(h_acc >> 32);
+                    const nb: usize = (@as(usize, pf_z3_cnt[j]) + 7) >> 3;
+                    const dir_off: usize = pf_z3_dir[j];
+                    const bheads = bp + dir_off;
+                    var b: usize = 0;
+                    var rem: usize = nb;
+                    while (rem > 1) {
+                        const half = rem >> 1;
+                        const mid = b + half;
+                        if (std.mem.readInt(u32, bheads[mid * 4 ..][0..4], .little) < target_h32) b = mid;
+                        rem -= half;
+                    }
+                    if (b + 1 < nb and std.mem.readInt(u32, bheads[b * 4 ..][0..4], .little) < target_h32) b += 1;
+                    const boff: usize = std.mem.readInt(u16, (bheads + nb * 4)[b * 2 ..][0..2], .little);
+                    @prefetch(bp + boff, .{ .rw = .read, .locality = 1, .cache = .data });
+                    @prefetch(bp + boff + 128, .{ .rw = .read, .locality = 1, .cache = .data });
+                }
+            }
+
+            // Stage 3c: Filter upper levels via prefix Bloom, position surviving cursors, and emit live entries
+            for (0..n) |j| {
+                const pfx = sorted_prefixes[base + j];
+                const has_bl = pf_has_bloom[j];
+                const h64 = pf_h64[j];
+                var match_count: usize = 0;
+                var only_is_mem = false;
+                var only_idx: usize = 0;
+                var active_mem_mask: u8 = 0;
+                var active_sst_idxs: [70]u8 = undefined;
+                var active_sst_count: usize = 0;
+
+                for (0..num_mem) |mi| {
+                    if (has_bl and !mem_ptrs[mi].mayContainPrehashed(h64)) continue;
+                    mem_cursors[mi].seekForwardWithFinger(mem_ptrs[mi], pfx, &mem_fingers[mi]);
+                    if (mem_cursors[mi].valid and std.mem.startsWith(u8, mem_cursors[mi].userKey(), pfx)) {
+                        match_count += 1;
+                        only_is_mem = true;
+                        only_idx = mi;
+                        active_mem_mask |= @as(u8, 1) << @intCast(mi);
+                    }
+                }
+
+                for (0..num_sst) |si| {
+                    const sc = &sst_cursors[si];
+                    if (lockfree and heaviest_sst_idx != null and si == heaviest_sst_idx.? and heaviest_file_count >= 2) {
+                        if (pf_r[j]) |hr| {
+                            if (has_bl and hr.hasPrefixFastBloom() and !hr.mayContainPrefixFastBloom(h64)) continue;
+                            try sc.seekForwardForPrefix(lockfree, pfx, hr, pf_fi[j], pf_bi[j]);
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        if (sc.file_idx < sc.file_end) {
+                            if (std.mem.order(u8, sc.files[sc.file_idx].largest.user_key, pfx) == .lt) {
+                                sc.reader = null;
+                                sc.valid = false;
+                                const rem = sc.files[sc.file_idx + 1 .. sc.file_end];
+                                sc.file_idx = sc.file_idx + 1 + findFirstOverlappingFile(rem, pfx, true);
+                            }
+                        }
+                        if (sc.file_idx >= sc.file_end) continue;
+                        const fm = &sc.files[sc.file_idx];
+                        if (SstLevelRangeCursor.compareKeyToPrefix(fm.smallest.user_key, pfx) == .past) continue;
+                        if (has_bl) {
+                            if (self.fileReader(fm)) |r| {
+                                if (r.hasPrefixFastBloom() and !r.mayContainPrefixFastBloom(h64)) continue;
+                            } else continue;
+                        }
+                        try sc.seekForwardForPrefix(lockfree, pfx, null, 0, 0);
+                    }
+                    if (sc.valid and std.mem.startsWith(u8, sc.userKey(), pfx)) {
+                        match_count += 1;
+                        only_is_mem = false;
+                        only_idx = si;
+                        active_sst_idxs[active_sst_count] = @intCast(si);
+                        active_sst_count += 1;
+                    }
+                }
+
+                if (match_count == 0) continue;
+
+                // Fast path (95%+ of probes!): single active source for this prefix -> direct emit with 0 merge heap!
+                if (match_count == 1) {
+                    if (only_is_mem) {
+                        const mc = &mem_cursors[only_idx];
+                        while (mc.valid and std.mem.startsWith(u8, mc.userKey(), pfx)) {
+                            if (mc.opType() == .value) try onFound(ctx, mc.userKey(), mc.value());
+                            mc.advance();
+                        }
+                    } else {
+                        const sc = &sst_cursors[only_idx];
+                        while (sc.valid and std.mem.startsWith(u8, sc.userKey(), pfx)) {
+                            if (sc.opType() == .value) try onFound(ctx, sc.userKey(), sc.value());
+                            try sc.advance(lockfree);
+                        }
+                    }
+                    continue;
+                }
+
+                // Multi-source exact MVCC merge over ONLY the active matching sources for `pfx`!
+                var key_copy_stack: [512]u8 = undefined;
+                while (true) {
+                    var best_is_mem = false;
+                    var best_idx: usize = 0;
+                    var found_any = false;
+                    var best_key: []const u8 = &.{};
+                    var best_seq: u64 = 0;
+                    var has_tie = false;
+
+                    for (0..num_mem) |mi| {
+                        if ((active_mem_mask & (@as(u8, 1) << @intCast(mi))) == 0) continue;
+                        const mc = &mem_cursors[mi];
+                        if (!mc.valid) continue;
+                        const k = mc.userKey();
+                        if (!std.mem.startsWith(u8, k, pfx)) continue;
+                        const s = mc.seq();
+                        if (!found_any) {
+                            found_any = true;
+                            best_is_mem = true;
+                            best_idx = mi;
+                            best_key = k;
+                            best_seq = s;
+                        } else {
+                            const ord = std.mem.order(u8, k, best_key);
+                            if (ord == .lt) {
+                                best_is_mem = true;
+                                best_idx = mi;
+                                best_key = k;
+                                best_seq = s;
+                                has_tie = false;
+                            } else if (ord == .eq) {
+                                has_tie = true;
+                                if (s > best_seq) {
+                                    best_is_mem = true;
+                                    best_idx = mi;
+                                    best_key = k;
+                                    best_seq = s;
+                                }
+                            }
+                        }
+                    }
+
+                    for (active_sst_idxs[0..active_sst_count]) |si_u8| {
+                        const si: usize = si_u8;
+                        const sc = &sst_cursors[si];
+                        if (!sc.valid) continue;
+                        const k = sc.userKey();
+                        if (!std.mem.startsWith(u8, k, pfx)) continue;
+                        const s = sc.seq();
+                        if (!found_any) {
+                            found_any = true;
+                            best_is_mem = false;
+                            best_idx = si;
+                            best_key = k;
+                            best_seq = s;
+                        } else {
+                            const ord = std.mem.order(u8, k, best_key);
+                            if (ord == .lt) {
+                                best_is_mem = false;
+                                best_idx = si;
+                                best_key = k;
+                                best_seq = s;
+                                has_tie = false;
+                            } else if (ord == .eq) {
+                                has_tie = true;
+                                if (s > best_seq) {
+                                    best_is_mem = false;
+                                    best_idx = si;
+                                    best_key = k;
+                                    best_seq = s;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!found_any) break;
+
+                    const best_op = if (best_is_mem) mem_cursors[best_idx].opType() else sst_cursors[best_idx].opType();
+                    if (best_op == .value) {
+                        const val = if (best_is_mem) mem_cursors[best_idx].value() else sst_cursors[best_idx].value();
+                        try onFound(ctx, best_key, val);
+                    }
+
+                    if (!has_tie) {
+                        if (best_is_mem) {
+                            mem_cursors[best_idx].advance();
+                        } else {
+                            try sst_cursors[best_idx].advance(lockfree);
+                        }
+                    } else {
+                        var heap_copy: ?[]u8 = null;
+                        defer if (heap_copy) |hc| allocator.free(hc);
+                        const owned_k: []const u8 = if (best_key.len <= key_copy_stack.len) blk: {
+                            @memcpy(key_copy_stack[0..best_key.len], best_key);
+                            break :blk key_copy_stack[0..best_key.len];
+                        } else blk: {
+                            const hc = try allocator.dupe(u8, best_key);
+                            heap_copy = hc;
+                            break :blk hc;
+                        };
+                        for (0..num_mem) |mi| {
+                            if ((active_mem_mask & (@as(u8, 1) << @intCast(mi))) != 0 and
+                                mem_cursors[mi].valid and std.mem.eql(u8, mem_cursors[mi].userKey(), owned_k))
+                            {
+                                mem_cursors[mi].advance();
+                            }
+                        }
+                        for (active_sst_idxs[0..active_sst_count]) |si_u8| {
+                            const si: usize = si_u8;
+                            if (sst_cursors[si].valid and std.mem.eql(u8, sst_cursors[si].userKey(), owned_k)) {
+                                try sst_cursors[si].advance(lockfree);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Visits all live visible entries whose `user_key` starts with any prefix in `sorted_prefixes`
+    /// (MUST be strictly sorted, deduplicated, and prefix-free). Generalizes across arbitrary key types.
+    pub fn multiVisitPrefixesWithSlot(
+        self: *LSMTree,
+        allocator: std.mem.Allocator,
+        sorted_prefixes: []const []const u8,
+        snapshot_in: u64,
+        reader_slot: ?usize,
+        ctx: anytype,
+        comptime onFound: fn (@TypeOf(ctx), []const u8, []const u8) anyerror!void,
+    ) !void {
+        if (sorted_prefixes.len == 0) return;
+
+        var need_fallback = false;
+        {
+            var used_slot = false;
+            if (reader_slot) |sidx| {
+                self.reader_slots[sidx].active.store(1, .seq_cst);
+                if (self.writer_waiting.load(.seq_cst) == 0) {
+                    used_slot = true;
+                } else {
+                    self.reader_slots[sidx].active.store(0, .release);
+                    self.mu.lockSharedUncancelable(self.io);
+                }
+            } else {
+                self.mu.lockSharedUncancelable(self.io);
+            }
+            defer {
+                if (used_slot) {
+                    self.reader_slots[reader_slot.?].active.store(0, .release);
+                } else {
+                    self.mu.unlockShared(self.io);
+                }
+            }
+
+            if (self.has_any_range_deletes.load(.acquire) or self.mem.is_hash or (self.imm != null and self.imm.?.is_hash)) {
+                need_fallback = true;
+            } else {
+                const snap = @min(snapshot_in, self.seq_num.load(.acquire));
+                if (snap == 0) return;
+
+                if (reader_slot != null and self.block_cache.enterLockFreeRead(reader_slot)) {
+                    defer self.block_cache.exitLockFreeRead(reader_slot);
+                    const ok = try self.runMultiPrefixFast(true, allocator, sorted_prefixes, snap, reader_slot, ctx, onFound);
+                    if (ok) return;
+                    need_fallback = true;
+                } else {
+                    const ok = try self.runMultiPrefixFast(false, allocator, sorted_prefixes, snap, reader_slot, ctx, onFound);
+                    if (ok) return;
+                    need_fallback = true;
+                }
+            }
+        }
+
+        if (need_fallback) {
+            for (sorted_prefixes) |pfx| {
+                var hi_buf: [512]u8 = undefined;
+                var hi_heap: ?[]u8 = null;
+                defer if (hi_heap) |hh| allocator.free(hh);
+                const hi_slice: ?[]const u8 = blk: {
+                    if (pfx.len <= hi_buf.len) {
+                        @memcpy(hi_buf[0..pfx.len], pfx);
+                        var k = pfx.len;
+                        while (k > 0) {
+                            k -= 1;
+                            if (hi_buf[k] != 0xFF) {
+                                hi_buf[k] += 1;
+                                break :blk hi_buf[0 .. k + 1];
+                            }
+                        }
+                        break :blk null;
+                    } else {
+                        const hh = try allocator.dupe(u8, pfx);
+                        hi_heap = hh;
+                        var k = hh.len;
+                        while (k > 0) {
+                            k -= 1;
+                            if (hh[k] != 0xFF) {
+                                hh[k] += 1;
+                                break :blk hh[0 .. k + 1];
+                            }
+                        }
+                        break :blk null;
+                    }
+                };
+                _ = try self.visitRangeLimitFallback(allocator, pfx, true, hi_slice, false, std.math.maxInt(usize), snapshot_in, ctx, onFound);
+            }
+        }
     }
 
     pub fn newIteratorAt(self: *LSMTree, allocator: std.mem.Allocator, snap: u64) !Iterator {
